@@ -1,0 +1,10 @@
+[package]
+name = "lib"
+version = "0.1.0"
+description = "xref analysis engine"
+license = "LicenseRef-XSAL-1.0"
+edition = "2021"
+autobins = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

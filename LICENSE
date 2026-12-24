@@ -1,0 +1,158 @@
+# XREF SOURCE-AVAILABLE LICENSE
+## XSAL 1.0
+
+Copyright (c) 2026 itwasforyou
+
+All rights reserved.
+
+This license governs the use, modification, and redistribution of XREF, including its source code, compiled versions, documentation, and associated project materials.
+
+By using, copying, modifying, or distributing this software, you agree to the terms of this license.
+
+## 1. Definitions
+
+For the purposes of this license:
+
+**"Software"** refers to XREF and all source code, object code, documentation, assets, and other materials distributed as part of the project.
+
+**"Original Software"** refers to the original XREF project and its officially published versions.
+
+**"Derivative Work"** refers to any modified version, fork, adaptation, or work based on or incorporating the Software or a substantial portion of it.
+
+**"Redistribution"** refers to making the Software or a Derivative Work available to another person or entity, including through repositories, downloads, websites, or other distribution methods.
+
+**"Copyright Holder"** refers to the original copyright holder of XREF.
+
+**"You"** refers to any individual or legal entity exercising rights under this license.
+
+## 2. Grant of Rights
+
+Subject to the conditions and restrictions of this license, the Copyright Holder grants you a limited, worldwide, non-exclusive, non-transferable, and royalty-free license to:
+
+- Use the Software for personal, educational, research, and professional purposes.
+- Use the Software for commercial purposes, including within businesses and organizations.
+- Study, inspect, and analyze the source code.
+- Modify the Software for personal or internal use.
+- Create forks and Derivative Works.
+- Redistribute the Software and Derivative Works free of charge, provided all conditions of this license are followed.
+
+This license does not transfer ownership or copyright of the Software.
+
+All rights not expressly granted remain reserved by the Copyright Holder.
+
+## 3. Commercial Use and Distribution
+
+Commercial use of the Software is permitted.
+
+Individuals, businesses, and organizations may use XREF as part of their professional or commercial activities without requiring additional permission or payment.
+
+However, you may not sell, monetize, or commercially distribute the Software or any Derivative Work.
+
+Without limiting this restriction, you may not:
+
+- Sell copies of the Software or Derivative Works.
+- Charge a fee for access to, downloads of, or distribution of the Software or Derivative Works.
+- Offer the Software or Derivative Works as a paid product or service.
+- Sell, rent, lease, or sublicense the Software or Derivative Works in exchange for compensation.
+- Include the Software or Derivative Works in a paid package where access to the Software itself is part of what is being sold.
+- Circumvent these restrictions through repackaging, renaming, modification, or redistribution.
+
+Redistribution must be free of charge. This does not prohibit commercial use of XREF within a larger professional workflow where the Software itself is not being sold or monetized.
+
+## 4. Attribution and Copyright Notices
+
+All copies and Derivative Works must retain:
+
+- The original copyright notice.
+- This license in its entirety.
+- Existing ownership and attribution notices.
+- Any applicable notices identifying the original XREF project.
+
+You may not remove, conceal, misrepresent, or replace the original project's attribution or ownership information.
+
+Forks and Derivative Works must clearly acknowledge that they are based on XREF.
+
+You may identify yourself as the author of your own modifications, but you may not claim authorship or ownership of the Original Software.
+
+## 5. Forks and Modifications
+
+You are permitted to modify the Software and create independent forks and Derivative Works.
+
+If you publicly distribute a fork or Derivative Work, you must:
+
+- Preserve the original copyright notice and attribution.
+- Include this license in its entirety.
+- Clearly identify the project as a modified version of XREF.
+- Provide a reasonable description of the modifications.
+- Distribute the Derivative Work under this same license.
+- Avoid presenting the fork as an official version or release of XREF.
+
+You may give your fork a different name, logo, visual identity, and branding. However, changing the identity of a fork does not remove the obligation to acknowledge the original XREF project.
+
+You may not claim that you created or own the Original Software.
+
+If you wish to have your improvements incorporated into the official XREF project, you are encouraged to submit them to the original repository for review.
+
+Contributing improvements upstream is encouraged but not required.
+
+## 6. License Continuity
+
+All publicly distributed Derivative Works must remain subject to XSAL.
+
+You may not relicense the Software or a Derivative Work under a more permissive license or impose additional terms that remove, weaken, or conflict with the restrictions and obligations established by this license.
+
+You may not grant recipients rights that you do not possess under this license.
+
+## 7. Contributions
+
+Unless explicitly agreed otherwise in writing, contributions submitted to the original XREF project are provided under this license.
+
+Contributors retain ownership of their original contributions.
+
+By submitting a contribution, you grant the Copyright Holder a perpetual, worldwide, non-exclusive, royalty-free license to use, reproduce, modify, incorporate, distribute, and sublicense that contribution as part of XREF, subject to the applicable terms of this license.
+
+Contributors must have the legal right to submit the materials they contribute.
+
+## 8. Third-Party Materials
+
+This license applies only to materials that are owned or controlled by the Copyright Holder and distributed as part of XREF.
+
+Third-party libraries, dependencies, assets, and other externally owned materials remain subject to their respective licenses.
+
+Nothing in this license overrides or replaces the terms of a third-party license.
+
+## 9. Termination and Reinstatement
+
+Any violation of this license automatically terminates the permissions granted to you.
+
+Upon termination, you must immediately stop exercising the rights granted under this license, including using, modifying, and distributing the Software and Derivative Works.
+
+The Copyright Holder may, at their sole discretion, reinstate your permissions in writing.
+
+Reinstatement may be granted after the violation has been corrected or under other conditions determined by the Copyright Holder.
+
+Termination does not remove any obligations or liabilities arising from violations that occurred before termination.
+
+## 10. Disclaimer of Warranty
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
+
+THE COPYRIGHT HOLDER SHALL NOT BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE USE OF, INABILITY TO USE, MODIFICATION OF, OR DISTRIBUTION OF THE SOFTWARE, TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW.
+
+## 11. Project Name and Identity
+
+This license does not grant permission to use the XREF name, logo, branding, or other project identity in a manner that falsely implies official affiliation, endorsement, or authorization.
+
+Independent forks may establish their own names, logos, and identities, provided they continue to comply with the attribution requirements of this license.
+
+## 12. Reservation of Rights
+
+All rights not expressly granted by this license are reserved by the Copyright Holder.
+
+Nothing in this license shall be interpreted as transferring ownership of the Original Software or granting rights beyond those explicitly stated.
+
+## 13. Acceptance
+
+By exercising any of the permissions granted under this license, you acknowledge that you have read, understood, and agreed to its terms.
+
+If you do not agree to these terms, you may not exercise the permissions granted by this license.
