@@ -50,7 +50,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          releaseName: "xref nightly (${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }})"
+          releaseName: "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           releaseBody: "Experimental nightly build. Not a stable release."
           releaseDraft: true
           prerelease: true
