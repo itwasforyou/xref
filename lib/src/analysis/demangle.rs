@@ -214,7 +214,6 @@ impl Itanium<'_> {
                     self.hasReturnType = true;
                 }
 
-                // trailing unqualified components of a data name (e.g. _ZSt4cout)
                 loop {
                     match self.peek() {
                         Some(b'0'..=b'9') => {
@@ -849,7 +848,6 @@ impl Msvc<'_> {
             parts.push(op.to_string());
         }
 
-        // scope components separated by '@', terminated by a bare '@' (second half of "@@")
         loop {
             if self.peek() == Some(b'@') {
                 self.pos += 1;
@@ -870,7 +868,6 @@ impl Msvc<'_> {
             }
         }
 
-        // scope@name@@ -> parts are reversed (name first)
         if parts.is_empty() {
             return None;
         }
@@ -895,7 +892,6 @@ impl Msvc<'_> {
         }
 
         if !parts.is_empty() {
-            // scope components are stored innermost first
             let scope: Vec<&str> = parts.iter().rev().map(|s| s.as_str()).collect();
             out = format!("{}::{}", scope.join("::"), out);
         }
@@ -917,8 +913,6 @@ impl Msvc<'_> {
             return Some(format!("{} {}", ty, out));
         }
 
-        // function class: globals/statics use 2 header chars (class + access), member functions 4
-        // (class + ptr64 qualifier + cv + calling convention)
         if !cls.is_ascii_uppercase() {
             return None;
         }
@@ -1163,7 +1157,6 @@ mod tests {
     #[test]
     fn demanglesBase36Substitutions() {
         assert_eq!(demangle("_ZN1A1fIiEEvT_").as_deref(), Some("void A::f<int>(int)"));
-        // S0_ is the first numbered substitution; S_ is the first candidate.
         assert_eq!(demangle("_Z1fI1A1BEvS0_S0_").as_deref(), Some("void f<A, B>(A, A)"));
     }
 

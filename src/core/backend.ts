@@ -43,7 +43,6 @@ export async function loadBinary(path: string): Promise<BinaryView> {
   return view;
 }
 
-// A count of 0 asks the backend for every instruction in the function.
 export async function readDisasm(path: string, hash: string, address: number, count: number): Promise<DisasmPage> {
   const { invoke } = await import('@tauri-apps/api/core');
 

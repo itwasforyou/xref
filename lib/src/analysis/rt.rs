@@ -107,7 +107,6 @@ fn msvcRtti(data: &[u8], parsed: &Parsed, a: &Analysis, classes: &mut Vec<RttiCl
     let base = parsed.imageBase;
     let is64 = parsed.bits == 64;
 
-    // 1. Type descriptors: ".<type><class>@@"
     let mut descs: HashMap<u64, String> = HashMap::new();
 
     for sec in &parsed.sections {
@@ -154,8 +153,7 @@ fn msvcRtti(data: &[u8], parsed: &Parsed, a: &Analysis, classes: &mut Vec<RttiCl
         return;
     }
 
-    // 2. Complete Object Locators
-    let mut cols: Vec<(u64, u64, Vec<String>)> = Vec::new(); // (colVa, typeDescVa, bases)
+    let mut cols: Vec<(u64, u64, Vec<String>)> = Vec::new();
 
     for sec in &parsed.sections {
         if sec.executable || sec.rawSize < 24 || sec.kind == "header" {
@@ -211,7 +209,6 @@ fn msvcRtti(data: &[u8], parsed: &Parsed, a: &Analysis, classes: &mut Vec<RttiCl
         }
     }
 
-    // 3. references to COLs in data: qword before vtable
     let mut colRefs: HashMap<u64, u64> = HashMap::new();
     let colAddrs: std::collections::HashSet<u64> = cols.iter().map(|(va, _, _)| *va).collect();
 
@@ -344,7 +341,6 @@ fn resolveMethod(a: &Analysis, addr: u64) -> String {
 
 fn itaniumRtti(data: &[u8], parsed: &Parsed, a: &Analysis, classes: &mut Vec<RttiClass>, vtables: &mut Vec<VTable>) {
     let ptrSize: u64 = if parsed.bits == 64 { 8 } else { 4 };
-    // 1. find typeinfo objects: [vptr][namePtr] where name is a mangled type name
     let mut typeinfos: Vec<(u64, String)> = Vec::new();
     let mut seenNames: HashMap<String, u64> = HashMap::new();
 
@@ -438,7 +434,6 @@ fn itaniumRtti(data: &[u8], parsed: &Parsed, a: &Analysis, classes: &mut Vec<Rtt
         classes.push(RttiClass { address: *tiVa, name: name.clone(), vtable: None, bases: baseLists[i].clone(), flavor: "Itanium".into() });
     }
 
-    // 2. find references to typeinfo addresses in data; the next address point is a vtable
     let align = ptrSize as usize;
 
     for sec in &parsed.sections {

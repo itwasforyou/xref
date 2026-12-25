@@ -39,8 +39,17 @@ impl<'a> Decomp<'a> {
 
     pub(super) fn analyzeUsage(&mut self, stmtsOut: &[Vec<TrackedStmt>], edgeOut: &[HashMap<usize, Vec<TrackedStmt>>], terms: &[Term]) {
         let (accesses, stackVars) = crate::analysis::ir::stackAccesses(self.f, &self.a.parsed);
+        let mut anyOffsets: HashSet<i64> = HashSet::new();
+        let mut realOffsets: HashSet<i64> = HashSet::new();
 
         for acc in &accesses {
+            anyOffsets.insert(acc.offset);
+            let isPushPop = self.f.insns.binary_search_by_key(&acc.address, |i| i.address).ok()
+                .map(|idx| matches!(self.f.insns[idx].op, Op::Push | Op::Pop)).unwrap_or(false);
+            if isPushPop {
+                continue;
+            }
+            realOffsets.insert(acc.offset);
             let sz = if acc.size == 0 { self.ptr as u8 } else { acc.size };
             let e = self.localSizes.entry(acc.offset).or_insert(0);
 
@@ -50,11 +59,15 @@ impl<'a> Decomp<'a> {
         }
 
         for c in &stackVars {
-            self.localSizes.entry(*c).or_insert(self.ptr as u8);
+            if realOffsets.contains(c) {
+                self.localSizes.entry(*c).or_insert(self.ptr as u8);
+            }
         }
 
         for c in &self.f.frame.offsets {
-            self.localSizes.entry(*c).or_insert(self.ptr as u8);
+            if !anyOffsets.contains(c) || realOffsets.contains(c) {
+                self.localSizes.entry(*c).or_insert(self.ptr as u8);
+            }
         }
 
         for list in stmtsOut {
@@ -124,6 +137,12 @@ impl<'a> Decomp<'a> {
                     self.walkExpr(a, addrs);
                 }
             }
+            Stmt::CallIndirect(target, args) => {
+                self.walkExpr(target, addrs);
+                for a in args {
+                    self.walkExpr(a, addrs);
+                }
+            }
             Stmt::Return(Some(e)) => self.walkExpr(e, addrs),
             Stmt::If(c, inner) => {
                 self.walkExpr(c, addrs);
@@ -139,11 +158,21 @@ impl<'a> Decomp<'a> {
     pub(super) fn walkExpr(&mut self, e: &Expr, addrs: &[u64]) {
         match e {
             Expr::Deref(inner, size) => self.walkAddress(inner, *size, addrs),
+            Expr::FpMem(a) => {
+                self.fpDepth += 1;
+                self.walkExpr(a, addrs);
+                self.fpDepth -= 1;
+            }
             Expr::Local(c) => {
                 self.localSizes.entry(*c).or_insert(0);
                 self.noteLocal(*c, addrs);
             }
-            Expr::Param(i) => self.noteParam(*i, addrs),
+            Expr::Param(i) => {
+                if self.narrowDepth == 0 {
+                    self.paramFull.insert(*i);
+                }
+                self.noteParam(*i, addrs);
+            }
             Expr::StackArg(_) => {
                 if let Some(i) = self.paramIndexOf(e) {
                     self.noteParam(i, addrs);
@@ -162,10 +191,73 @@ impl<'a> Decomp<'a> {
             }
             Expr::Sx(a) => {
                 self.markSigned(a);
+                self.sxDepth += 1;
+                self.walkExpr(a, addrs);
+                self.sxDepth -= 1;
+            }
+            Expr::Zx(a) => {
+                self.markUnsigned(a);
                 self.walkExpr(a, addrs);
             }
-            Expr::Not(a) | Expr::Neg(a) | Expr::Zx(a) => self.walkExpr(a, addrs),
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) => {
+            Expr::Trunc(w, a) => {
+                self.noteExprWidth(a, *w);
+                self.narrowDepth += 1;
+                self.walkExpr(a, addrs);
+                self.narrowDepth -= 1;
+            }
+            Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) => self.walkExpr(a, addrs),
+            Expr::FpBin(_, _, a, b) => {
+                self.fpDepth += 1;
+                self.walkExpr(a, addrs);
+                self.walkExpr(b, addrs);
+                self.fpDepth -= 1;
+            }
+            Expr::FpUn(_, _, a)
+            | Expr::FpConv(_, a)
+            | Expr::FpToInt { inner: a, .. } => {
+                self.fpDepth += 1;
+                self.walkExpr(a, addrs);
+                self.fpDepth -= 1;
+            }
+            Expr::FpFromInt { int_w, signed, inner: a, .. } => {
+                if *signed { self.markSigned(a); } else { self.markUnsigned(a); }
+                self.noteExprWidth(a, *int_w);
+                self.markScalarIntParams(a);
+                self.walkExpr(a, addrs);
+            }
+            Expr::Sar(a, b) => {
+                self.markSigned(a);
+                self.walkExpr(a, addrs);
+                self.walkExpr(b, addrs);
+            }
+            Expr::Shr(a, b) => {
+                self.markUnsigned(a);
+                self.walkExpr(a, addrs);
+                self.walkExpr(b, addrs);
+            }
+            Expr::Div(signed, a, b) | Expr::Mod(signed, a, b) => {
+                if *signed {
+                    self.markSigned(a);
+                    self.markSigned(b);
+                } else {
+                    self.markUnsigned(a);
+                    self.markUnsigned(b);
+                }
+                self.walkExpr(a, addrs);
+                self.walkExpr(b, addrs);
+            }
+            Expr::Cmp(op, a, b) => {
+                if op.starts_with('u') {
+                    self.markUnsigned(a);
+                    self.markUnsigned(b);
+                } else if matches!(*op, "<" | "<=" | ">" | ">=") {
+                    self.markSigned(a);
+                    self.markSigned(b);
+                }
+                self.walkExpr(a, addrs);
+                self.walkExpr(b, addrs);
+            }
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) => {
                 self.walkExpr(a, addrs);
                 self.walkExpr(b, addrs);
             }
@@ -179,6 +271,52 @@ impl<'a> Decomp<'a> {
                     self.walkExpr(a, addrs);
                 }
             }
+            Expr::CallIndirect(target, args) => {
+                self.walkExpr(target, addrs);
+                for a in args {
+                    self.walkExpr(a, addrs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn markScalarIntParams(&mut self, e: &Expr) {
+        match e {
+            Expr::Param(i) => { self.paramScalarInt.insert(*i); }
+            Expr::FpMem(a) | Expr::Trunc(_, a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) => self.markScalarIntParams(a),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Div(_, a, b) | Expr::Mod(_, a, b) => {
+                self.markScalarIntParams(a);
+                self.markScalarIntParams(b);
+            }
+            Expr::Cond(_, a, b) => {
+                self.markScalarIntParams(a);
+                self.markScalarIntParams(b);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn noteExprWidth(&mut self, e: &Expr, w: u8) {
+        if w == 0 || w > 8 {
+            return;
+        }
+        match e {
+            Expr::Param(i) => {
+                let ent = self.paramSizes.entry(*i).or_insert(0);
+                if w > *ent { *ent = w; }
+            }
+            Expr::StackArg(_) => {
+                if let Some(i) = self.paramIndexOf(e) {
+                    let ent = self.paramSizes.entry(i).or_insert(0);
+                    if w > *ent { *ent = w; }
+                }
+            }
+            Expr::Trunc(_, a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) => self.noteExprWidth(a, w),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) => {
+                self.noteExprWidth(a, w);
+                self.noteExprWidth(b, w);
+            }
             _ => {}
         }
     }
@@ -186,39 +324,130 @@ impl<'a> Decomp<'a> {
     pub(super) fn markSigned(&mut self, e: &Expr) {
         match e {
             Expr::Deref(inner, size) => self.markSignedAddr(inner, *size),
-            Expr::Local(c) => { self.localSigned.insert(*c); }
+            Expr::Local(c) => {
+                self.localSigned.insert(*c);
+                self.localUnsigned.remove(c);
+            }
+            Expr::Param(i) => {
+                self.paramSigned.insert(*i);
+                self.paramUnsigned.remove(i);
+            }
             Expr::Reg(n) => {
-                if let Some(t) = self.tempTypes.get_mut(n) {
+                if self.tempNames.contains(n) {
+                    self.tempSigned.insert(n.clone());
+                    self.tempUnsigned.remove(n);
+                } else if let Some(t) = self.tempTypes.get_mut(n) {
                     t.signed = true;
                     t.typeName = intTypeName(t.size, true);
                 }
+            }
+            Expr::Trunc(w, a) => {
+                let narrowLoad = matches!(a.as_ref(), Expr::Deref(_, sz) if *sz > 0 && *sz < *w);
+                if !narrowLoad {
+                    self.markSigned(a);
+                }
+            }
+            Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) => self.markSigned(a),
+            Expr::Add(a, _) | Expr::Sub(a, _) | Expr::Mul(a, _) | Expr::And(a, _) | Expr::Or(a, _) | Expr::Xor(a, _) | Expr::Sar(a, _) => self.markSigned(a),
+            Expr::Cond(_, a, b) => {
+                self.markSigned(a);
+                self.markSigned(b);
             }
             _ => {}
         }
     }
 
-    pub(super) fn markSignedAddr(&mut self, e: &Expr, _size: u8) {
+    pub(super) fn markUnsigned(&mut self, e: &Expr) {
         match e {
-            Expr::Local(c) => { self.localSigned.insert(*c); }
-            Expr::Param(i) => { self.paramSigned.insert(*i); }
+            Expr::Deref(inner, size) => self.markUnsignedAddr(inner, *size),
+            Expr::Local(c) => {
+                self.localUnsigned.insert(*c);
+                self.localSigned.remove(c);
+            }
+            Expr::Param(i) => {
+                self.paramUnsigned.insert(*i);
+                self.paramSigned.remove(i);
+            }
+            Expr::Reg(n) => {
+                if self.tempNames.contains(n) {
+                    self.tempUnsigned.insert(n.clone());
+                    self.tempSigned.remove(n);
+                } else if let Some(t) = self.tempTypes.get_mut(n) {
+                    t.signed = false;
+                    t.typeName = intTypeName(t.size, false);
+                }
+            }
+            Expr::Trunc(_, a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) => self.markUnsigned(a),
+            Expr::Add(a, _) | Expr::Sub(a, _) | Expr::Mul(a, _) | Expr::And(a, _) | Expr::Or(a, _) | Expr::Xor(a, _) | Expr::Shr(a, _) => self.markUnsigned(a),
+            Expr::Cond(_, a, b) => {
+                self.markUnsigned(a);
+                self.markUnsigned(b);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn markSignedAddr(&mut self, e: &Expr, size: u8) {
+        match e {
+            Expr::Local(c) => {
+                self.localSigned.insert(*c);
+                self.localUnsigned.remove(c);
+            }
+            Expr::Param(i) => {
+                self.paramSigned.insert(*i);
+                self.paramUnsigned.remove(i);
+            }
             Expr::Global(a) => {
                 if let Some(g) = self.globalUses.get_mut(a) {
                     g.signed = true;
                 }
             }
+            Expr::Trunc(_, a) => self.markSignedAddr(a, size),
             Expr::Add(a, b) => {
                 if constI64(b).is_some() {
-                    self.markSignedAddr(a, _size);
+                    self.markSignedAddr(a, size);
                 } else if constI64(a).is_some() {
-                    self.markSignedAddr(b, _size);
+                    self.markSignedAddr(b, size);
                 } else {
-                    self.markSignedAddr(a, _size);
-                    self.markSignedAddr(b, _size);
+                    self.markSignedAddr(a, size);
+                    self.markSignedAddr(b, size);
                 }
             }
-            Expr::Sub(a, _) => self.markSignedAddr(a, _size),
-            Expr::Deref(inner, _) => self.markSignedAddr(inner, _size),
+            Expr::Sub(a, _) => self.markSignedAddr(a, size),
+            Expr::Deref(inner, _) => self.markSignedAddr(inner, size),
             other => self.markSigned(other),
+        }
+    }
+
+    pub(super) fn markUnsignedAddr(&mut self, e: &Expr, size: u8) {
+        match e {
+            Expr::Local(c) => {
+                self.localUnsigned.insert(*c);
+                self.localSigned.remove(c);
+            }
+            Expr::Param(i) => {
+                self.paramUnsigned.insert(*i);
+                self.paramSigned.remove(i);
+            }
+            Expr::Global(a) => {
+                if let Some(g) = self.globalUses.get_mut(a) {
+                    g.signed = false;
+                }
+            }
+            Expr::Trunc(_, a) => self.markUnsignedAddr(a, size),
+            Expr::Add(a, b) => {
+                if constI64(b).is_some() {
+                    self.markUnsignedAddr(a, size);
+                } else if constI64(a).is_some() {
+                    self.markUnsignedAddr(b, size);
+                } else {
+                    self.markUnsignedAddr(a, size);
+                    self.markUnsignedAddr(b, size);
+                }
+            }
+            Expr::Sub(a, _) => self.markUnsignedAddr(a, size),
+            Expr::Deref(inner, _) => self.markUnsignedAddr(inner, size),
+            other => self.markUnsigned(other),
         }
     }
 
@@ -286,7 +515,11 @@ impl<'a> Decomp<'a> {
             }
             Expr::StackArg(_) => {
                 if let Some(i) = self.paramIndexOf(inner) {
-                    let ent = self.paramPointer.entry(i).or_insert(elem);
+                    let ent = if self.fpDepth > 0 {
+                        self.fpParamPointer.entry(i).or_insert(elem)
+                    } else {
+                        self.paramPointer.entry(i).or_insert(elem)
+                    };
 
                     if (*ent == 0 || *ent > 8) && elem <= 8 {
                         *ent = elem;
@@ -299,9 +532,6 @@ impl<'a> Decomp<'a> {
             Expr::Reg(n) => self.tempAddr(n, elem, addrs),
             Expr::Deref(inner2, psz) => self.pointerAddr(inner2, *psz, elem, addrs),
             Expr::Add(a, b) => {
-                // A pointer that is loaded and then offset/indexed is a pointer
-                // expression: decompose it so field and array accesses on the
-                // loaded pointer are recovered like direct ones.
                 if let Some(off) = constI64(b) {
                     self.fieldAccess(a, off, loadSize, addrs);
                     self.walkExpr(b, addrs);
@@ -337,8 +567,25 @@ impl<'a> Decomp<'a> {
         }
     }
 
-    /// Records one field access on parameter `i` (including stack arguments).
+    pub(super) fn noteFieldSign(&mut self, off: i64, sz: u8) {
+        if off == 0 || sz == 0 || sz >= 4 {
+            return;
+        }
+        if self.sxDepth > 0 {
+            self.fieldSigned.insert((off, sz));
+        } else {
+            self.fieldUnsigned.insert((off, sz));
+        }
+    }
+
     pub(super) fn paramField(&mut self, i: u32, off: i64, sz: u8, addrs: &[u64]) {
+        self.noteFieldSign(off, sz);
+        if self.fpDepth > 0 {
+            let ent = self.fpParamPointer.entry(i).or_insert(sz);
+            if sz > *ent { *ent = sz; }
+            self.noteParam(i, addrs);
+            return;
+        }
         let ent = self.paramPointer.entry(i).or_insert(sz);
 
         if sz > *ent {
@@ -370,6 +617,7 @@ impl<'a> Decomp<'a> {
                 self.noteLocal(*c, addrs);
 
                 if off != 0 {
+                    self.noteFieldSign(off, sz);
                     let f = self.fieldAccesses.entry(*c).or_default();
                     let e = f.entry(off).or_insert(0);
 
@@ -392,6 +640,9 @@ impl<'a> Decomp<'a> {
                 }
             }
             Expr::Global(a) => {
+                if off != 0 {
+                    self.noteFieldSign(off, sz);
+                }
                 let g = self.globalUses.entry(*a).or_default();
                 g.pointerElem = Some(sz);
 
@@ -405,9 +656,8 @@ impl<'a> Decomp<'a> {
                 self.noteGlobal(*a, sz, false, addrs);
             }
             Expr::Deref(inner, psz) => {
-                // `inner` holds a pointer to the dereferenced value, so its
-                // element size is the direct load size, not the field size.
                 let pe = if *psz == 0 { sz } else { *psz };
+                self.noteFieldSign(off, sz);
                 match inner.as_ref() {
                     Expr::Local(c) => {
                         if off != 0 {
@@ -459,7 +709,11 @@ impl<'a> Decomp<'a> {
                 self.noteLocal(*c, addrs);
             }
             Expr::Param(i) => {
-                let ent = self.paramPointer.entry(*i).or_insert(elem);
+                let ent = if self.fpDepth > 0 {
+                    self.fpParamPointer.entry(*i).or_insert(elem)
+                } else {
+                    self.paramPointer.entry(*i).or_insert(elem)
+                };
 
                 if elem > *ent {
                     *ent = elem;
@@ -469,7 +723,11 @@ impl<'a> Decomp<'a> {
             }
             Expr::StackArg(_) => {
                 if let Some(i) = self.paramIndexOf(base) {
-                    let ent = self.paramPointer.entry(i).or_insert(elem);
+                    let ent = if self.fpDepth > 0 {
+                        self.fpParamPointer.entry(i).or_insert(elem)
+                    } else {
+                        self.paramPointer.entry(i).or_insert(elem)
+                    };
 
                     if elem > *ent {
                         *ent = elem;
@@ -492,6 +750,11 @@ impl<'a> Decomp<'a> {
         let sz = if size == 0 { self.ptr as u8 } else { size };
 
         match e {
+            Expr::FpMem(a) => {
+                self.fpDepth += 1;
+                self.walkAddress(a, size, addrs);
+                self.fpDepth -= 1;
+            }
             Expr::Local(c) => {
                 let ent = self.localSizes.entry(*c).or_insert(0);
 
@@ -507,7 +770,11 @@ impl<'a> Decomp<'a> {
                 }
             }
             Expr::Param(i) => {
-                let ent = self.paramPointer.entry(*i).or_insert(sz);
+                let ent = if self.fpDepth > 0 {
+                    self.fpParamPointer.entry(*i).or_insert(sz)
+                } else {
+                    self.paramPointer.entry(*i).or_insert(sz)
+                };
 
                 if sz > *ent {
                     *ent = sz;
@@ -550,14 +817,38 @@ impl<'a> Decomp<'a> {
 
     pub(super) fn exprWidth(&self, e: &Expr) -> u8 {
         match e {
-            Expr::Const(_) => self.ptr as u8,
-            Expr::Local(_) | Expr::Global(_) | Expr::Str(_) | Expr::StackArg(_) | Expr::Sp => self.ptr as u8,
-            Expr::Param(i) => self.paramTypes.get(i).map(|t| t.size).unwrap_or(self.ptr as u8),
-            Expr::Reg(n) => self.tempTypes.get(n).map(|t| t.size).unwrap_or(self.ptr as u8),
+            Expr::Const(_) => 0,
+            Expr::Global(_) | Expr::Str(_) | Expr::StackArg(_) | Expr::Sp => self.ptr as u8,
+            Expr::Local(c) => self.localTypes.get(c).map(|t| if t.size == 0 { self.ptr as u8 } else { t.size }).unwrap_or(self.ptr as u8),
+            Expr::Param(i) => self.paramTypes.get(i).map(|t| if t.size == 0 { self.ptr as u8 } else { t.size })
+                .or_else(|| self.paramSizes.get(i).copied().filter(|s| *s > 0)).unwrap_or(self.ptr as u8),
+            Expr::Reg(n) => self.tempTypes.get(n).map(|t| if t.size == 0 { self.ptr as u8 } else { t.size }).unwrap_or(self.ptr as u8),
             Expr::Deref(_, size) => if *size == 0 { self.ptr as u8 } else { *size },
-            Expr::Zx(_) | Expr::Sx(_) | Expr::Not(_) | Expr::Neg(_) | Expr::Cmp(_, _, _) | Expr::Cond(_, _, _) | Expr::Call(_, _) => self.ptr as u8,
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) => self.exprWidth(a).max(self.exprWidth(b)),
+            Expr::FpMem(a) => self.exprWidth(a),
+            Expr::Trunc(w, _) => if *w == 0 { self.ptr as u8 } else { *w },
+            Expr::FpBin(_, w, _, _) | Expr::FpUn(_, w, _) | Expr::FpConv(w, _) => *w,
+            Expr::FpFromInt { fp_w, .. } => *fp_w,
+            Expr::FpToInt { int_w, .. } => *int_w,
+            Expr::FpConst(w, _) => *w,
+            Expr::Zx(_) | Expr::Sx(_) | Expr::Not(_) | Expr::BitNot(_) | Expr::Neg(_) | Expr::Cmp(_, _, _) | Expr::Cond(_, _, _) | Expr::Call(_, _) | Expr::CallIndirect(_, _) => self.ptr as u8,
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(_, a, b) | Expr::Mod(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) => self.exprWidth(a).max(self.exprWidth(b)),
         }
+    }
+
+    pub(super) fn typeNameIsUnsigned(t: &str) -> bool {
+        let l = t.to_ascii_lowercase();
+        l.starts_with("uint") || l.starts_with("unsigned") || l.starts_with("size_t")
+            || (l.contains("size_t") && !l.contains("ssize_t"))
+    }
+
+    pub(super) fn scalarVarType(&self, size: u8, signed: bool, unsigned: bool) -> VarType {
+        let w = if size == 0 || size > 8 { self.ptr as u8 } else { size };
+        let name = if w == 8 {
+            if unsigned { "uint64_t".into() } else { "int64_t".into() }
+        } else {
+            intTypeName(w, signed && !unsigned)
+        };
+        VarType { typeName: name, size: w, pointer: false, signed: signed && !unsigned, array: None, fields: Vec::new() }
     }
 
         fn registerStruct(&mut self, name: &str, fields: &[(i64, u8)], signed: bool) {
@@ -565,8 +856,16 @@ impl<'a> Decomp<'a> {
         let end = fields.iter().map(|(o, s)| o.saturating_add(*s as i64)).max().unwrap_or(0).max(0) as u32;
         let align = fields.iter().map(|(_, s)| (*s as u32).clamp(1, 8)).max().unwrap_or(1);
         let size = ((end + align - 1) / align) * align;
-        let list: Vec<PseudoField> = fields.iter().map(|(o, s)| PseudoField {
-            offset: *o, size: *s, typeName: intTypeName(*s, signed),
+        let list: Vec<PseudoField> = fields.iter().map(|(o, s)| {
+            let key = (*o, *s);
+            let fsigned = if self.fieldUnsigned.contains(&key) {
+                false
+            } else if self.fieldSigned.contains(&key) {
+                true
+            } else {
+                signed
+            };
+            PseudoField { offset: *o, size: *s, typeName: intTypeName(*s, fsigned) }
         }).collect();
         self.structs.insert(name.to_string(), PseudoStruct { name: name.to_string(), size, fields: list });
     }
@@ -575,14 +874,48 @@ impl<'a> Decomp<'a> {
         let default = VarType { typeName: "int64_t".into(), size: ptrSize, pointer: false, signed: false, array: None, fields: Vec::new() };
         match e {
             Expr::Param(i) => self.paramTypes.get(i).cloned().unwrap_or(default),
-            Expr::Reg(n) => self.tempTypes.get(n).cloned().unwrap_or(default),
+            Expr::Reg(n) => {
+                if let Some(t) = self.tempTypes.get(n) {
+                    t.clone()
+                } else if n.starts_with("xmm") || n.starts_with('q') && n[1..].chars().all(|c| c.is_ascii_digit()) {
+                    fpVarType(16)
+                } else if n.starts_with("ymm") {
+                    fpVarType(32)
+                } else {
+                    default
+                }
+            }
+            Expr::FpBin(_, w, _, _) | Expr::FpUn(_, w, _) | Expr::FpConv(w, _) => fpVarType(*w),
+            Expr::FpFromInt { fp_w, .. } => fpVarType(*fp_w),
+            Expr::FpToInt { int_w, signed, .. } => self.scalarVarType(*int_w, *signed, !*signed),
+            Expr::FpConst(w, _) => fpVarType(*w),
             Expr::Call(name, _) => self.callReturnTypes.get(name).cloned().unwrap_or(default),
-            Expr::Sx(_) => VarType { typeName: "int64_t".into(), size: ptrSize, pointer: false, signed: true, array: None, fields: Vec::new() },
-            Expr::Zx(_) => VarType { typeName: "int64_t".into(), size: ptrSize, pointer: false, signed: false, array: None, fields: Vec::new() },
+            Expr::CallIndirect(_, _) => default,
+            Expr::Sx(_) => self.scalarVarType(ptrSize, true, false),
+            Expr::Zx(_) => self.scalarVarType(ptrSize, false, true),
+            Expr::Trunc(w, a) => {
+                let unsigned = self.exprUnsigned(a);
+                let signed = self.exprSigned(a);
+                self.scalarVarType(*w, signed, unsigned)
+            }
+            Expr::Div(signed, a, b) | Expr::Mod(signed, a, b) => {
+                let w = self.exprWidth(a).max(self.exprWidth(b));
+                self.scalarVarType(w, *signed, !*signed)
+            }
+            Expr::FpMem(a) => {
+                if let Expr::Deref(_, size) = a.as_ref() {
+                    let sz = if *size == 0 { ptrSize } else { *size };
+                    if sz == 4 || sz == 8 {
+                        return fpVarType(sz);
+                    }
+                }
+                self.typeForExpr(a, ptrSize)
+            }
             Expr::Deref(inner, size) => {
                 let sz = if *size == 0 { ptrSize } else { *size };
                 let signed = self.addressSigned(inner);
-                VarType { typeName: intTypeName(sz, signed), size: sz, pointer: false, signed, array: None, fields: Vec::new() }
+                let unsigned = self.addressUnsigned(inner);
+                self.scalarVarType(sz, signed, unsigned)
             }
             Expr::Cond(_, a, b) => {
                 let ta = self.typeForExpr(a, ptrSize);
@@ -590,14 +923,15 @@ impl<'a> Decomp<'a> {
                 if ta.pointer && tb.pointer { ta } else if ta.size >= tb.size && ta.pointer == tb.pointer { ta } else {
                     let w = self.exprWidth(e);
                     let w = if w == 0 || w > 8 { ptrSize } else { w };
-                    VarType { typeName: intTypeName(w, ta.signed || tb.signed), size: w, pointer: ta.pointer || tb.pointer, signed: ta.signed || tb.signed, array: None, fields: Vec::new() }
+                    let signed = ta.signed || tb.signed;
+                    let unsigned = (!signed) && (ta.typeName.starts_with("uint") || tb.typeName.starts_with("uint"));
+                    self.scalarVarType(w, signed, unsigned)
                 }
             }
             _ => {
                 let w = self.exprWidth(e);
                 let w = if w == 0 || w > 8 { ptrSize } else { w };
-                let signed = self.exprSigned(e);
-                VarType { typeName: intTypeName(w, signed), size: w, pointer: false, signed, array: None, fields: Vec::new() }
+                self.scalarVarType(w, self.exprSigned(e), self.exprUnsigned(e))
             }
         }
     }
@@ -606,19 +940,102 @@ impl<'a> Decomp<'a> {
         match e {
             Expr::Sx(_) => true,
             Expr::Zx(_) | Expr::Cmp(_, _, _) => false,
-            Expr::Reg(n) => self.tempTypes.get(n).map(|t| t.signed).unwrap_or(false),
-            Expr::Param(i) => self.paramTypes.get(i).map(|t| t.signed).unwrap_or(false),
+            Expr::Shr(_, _) => false,
+            Expr::Sar(_, _) => true,
+            Expr::Trunc(_, a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) | Expr::FpMem(a) => self.exprSigned(a),
+            Expr::Div(s, _, _) | Expr::Mod(s, _, _) => *s,
+            Expr::Reg(n) => self.tempTypes.get(n).map(|t| t.signed).unwrap_or_else(|| self.tempSigned.contains(n)),
+            Expr::Param(i) => self.paramTypes.get(i).map(|t| t.signed).unwrap_or_else(|| !self.paramUnsigned.contains(i)),
+            Expr::FpToInt { signed, .. } => *signed,
+            Expr::Local(c) => self.localTypes.get(c).map(|t| t.signed).unwrap_or_else(|| self.localSigned.contains(c)),
             Expr::Deref(inner, _) => self.addressSigned(inner),
+            Expr::Global(a) => self.globalUses.get(a).map(|g| g.signed).unwrap_or(false),
             Expr::Call(name, _) => self.callReturnTypes.get(name).map(|t| t.signed).unwrap_or(false),
+            Expr::CallIndirect(_, _) => false,
             Expr::Cond(_, a, b) => self.exprSigned(a) || self.exprSigned(b),
-            Expr::Not(a) | Expr::Neg(a) => self.exprSigned(a),
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) => self.exprSigned(a) || self.exprSigned(b),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) => self.exprSigned(a) || self.exprSigned(b),
+            _ => false,
+        }
+    }
+
+    pub(super) fn exprUnsigned(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Zx(_) => true,
+            Expr::Sx(_) => false,
+            Expr::Shr(_, _) => true,
+            Expr::Sar(_, _) => false,
+            Expr::Trunc(_, a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) | Expr::FpMem(a) => self.exprUnsigned(a),
+            Expr::Div(s, _, _) | Expr::Mod(s, _, _) => !*s,
+            Expr::Cmp(op, _, _) => op.starts_with('u'),
+            Expr::Param(i) => self.paramUnsigned.contains(i),
+            Expr::FpToInt { signed, .. } => !*signed,
+            Expr::Reg(n) => self.tempUnsigned.contains(n),
+            Expr::Local(c) => self.localUnsigned.contains(c),
+            Expr::Deref(inner, _) => self.addressUnsigned(inner),
+            Expr::Global(_) => false,
+            Expr::Call(name, _) => self.callReturnTypes.get(name).map(|t| Decomp::typeNameIsUnsigned(&t.typeName)).unwrap_or(false),
+            Expr::CallIndirect(_, _) => false,
+            Expr::Cond(_, a, b) => self.exprUnsigned(a) || self.exprUnsigned(b),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) => self.exprUnsigned(a) || self.exprUnsigned(b),
+            _ => false,
+        }
+    }
+
+    fn quickSpecialType(&self, e: &Expr) -> Option<VarType> {
+        let isSpecial = |t: &VarType| matches!(t.typeName.as_str(), "float" | "double" | "__m128" | "__m256");
+        match e {
+            Expr::FpBin(_, w, _, _) | Expr::FpUn(_, w, _) | Expr::FpConv(w, _) => Some(fpVarType(*w)),
+            Expr::FpFromInt { fp_w, .. } | Expr::FpConst(fp_w, _) => Some(fpVarType(*fp_w)),
+            Expr::FpToInt { int_w, signed, .. } => Some(self.scalarVarType(*int_w, *signed, !*signed)),
+            Expr::Param(i) => self.fpParamWidths.get(i).map(|w| fpVarType(*w)),
+            Expr::Reg(n) => {
+                if n.starts_with("xmm") { return Some(fpVarType(16)); }
+                if n.starts_with("ymm") { return Some(fpVarType(32)); }
+                let t = self.tempTypes.get(n)?;
+                if isSpecial(t) { Some(t.clone()) } else { None }
+            }
+            Expr::Local(c) => {
+                let t = self.localTypes.get(c)?;
+                if isSpecial(t) { Some(t.clone()) } else { None }
+            }
+            Expr::Call(name, _) => {
+                let t = self.callReturnTypes.get(name)?;
+                if isSpecial(t) { Some(t.clone()) } else { None }
+            }
+            Expr::CallIndirect(_, _) => None,
+            Expr::FpMem(a) => {
+                if let Expr::Deref(_, size) = a.as_ref() {
+                    let sz = if *size == 0 { self.ptr as u8 } else { *size };
+                    if sz == 4 || sz == 8 {
+                        return Some(fpVarType(sz));
+                    }
+                }
+                self.quickSpecialType(a)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn addressUnsigned(&self, e: &Expr) -> bool {
+        match e {
+            Expr::FpMem(a) => self.addressUnsigned(a),
+            Expr::Param(i) => self.paramUnsigned.contains(i),
+            Expr::Local(c) => self.localUnsigned.contains(c),
+            Expr::Trunc(_, a) => self.addressUnsigned(a),
+            Expr::Add(a, b) => {
+                if constI64(b).is_some() { self.addressUnsigned(a) }
+                else if constI64(a).is_some() { self.addressUnsigned(b) }
+                else { self.addressUnsigned(a) || self.addressUnsigned(b) }
+            }
+            Expr::Sub(a, _) => self.addressUnsigned(a),
+            Expr::Deref(inner, _) => self.addressUnsigned(inner),
             _ => false,
         }
     }
 
     pub(super) fn addressSigned(&self, e: &Expr) -> bool {
         match e {
+            Expr::FpMem(a) => self.addressSigned(a),
             Expr::Param(i) => self.paramSigned.contains(i),
             Expr::Local(c) => self.localSigned.contains(c),
             Expr::Global(a) => self.globalUses.get(a).map(|g| g.signed).unwrap_or(false),
@@ -652,6 +1069,9 @@ impl<'a> Decomp<'a> {
                 self.callReturnTypes.insert(name, typeFromName(&ret, ptrSize));
             }
         }
+        for (name, w) in &self.fpCallReturns {
+            self.callReturnTypes.insert(name.clone(), fpVarType(*w));
+        }
         let gkeys: Vec<u64> = self.globalUses.keys().copied().collect();
         for a in gkeys {
             let (fields, signed) = {
@@ -669,7 +1089,8 @@ impl<'a> Decomp<'a> {
         for i in 0..nParams {
             let hint = self.parsedSig.params.get(i).map(|s| normalizeType(s)).filter(|s| !s.is_empty() && s != "void");
             let iu = i as u32;
-            let signed = self.paramSigned.contains(&iu);
+            let unsigned = self.paramUnsigned.contains(&iu);
+            let signed = self.paramSigned.contains(&iu) && !unsigned;
             let pfields: Vec<(i64, u8)> = self.paramFields.get(&iu).map(|m| m.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default();
             let isStruct = pfields.len() >= 2 && !isArrayLayout(&pfields);
             let vt = if let Some(t) = hint {
@@ -686,9 +1107,11 @@ impl<'a> Decomp<'a> {
                 } else {
                     (Vec::new(), t)
                 };
-                let signed = signed || typeNameSaysSigned(&typeName);
+                let signed = signed || (!unsigned && typeNameSaysSigned(&typeName));
                 let size = if pointer { ptrSize } else { typeFromName(&typeName, ptrSize).size };
                 VarType { typeName, size, pointer, signed, array: None, fields }
+            } else if let Some(w) = self.fpParamWidths.get(&iu).copied() {
+                fpVarType(w)
             } else if self.methodThis && i == 0 {
                 let (t, class) = match &self.methodClass {
                     Some(c) if !c.is_empty() => (format!("{} *", c), Some(c.clone())),
@@ -716,8 +1139,16 @@ impl<'a> Decomp<'a> {
                 let name = layoutName(&pfields);
                 self.registerStruct(&name, &pfields, signed);
                 VarType { typeName: format!("{} *", name), size: ptrSize, pointer: true, signed, array: None, fields: pfields }
+            } else if let Some(elem) = self.fpParamPointer.get(&iu).copied().filter(|_| !self.paramScalarInt.contains(&iu)) {
+                let t = if elem == 0 || elem > 8 { "void *".to_string() } else { format!("{} *", intTypeName(elem, signed)) };
+                VarType { typeName: t, size: ptrSize, pointer: true, signed, array: None, fields: Vec::new() }
+            } else if self.paramFull.contains(&iu) || self.paramSizes.contains_key(&iu) {
+                let sz = if self.paramFull.contains(&iu) { ptrSize } else { self.paramSizes.get(&iu).copied().unwrap_or(0) };
+                let sz = if sz == 0 || sz > ptrSize { ptrSize } else { sz };
+                let narrow = sz < ptrSize;
+                self.scalarVarType(sz, narrow && self.paramSigned.contains(&iu) && !unsigned, narrow && unsigned)
             } else {
-                VarType { typeName: "int64_t".to_string(), size: ptrSize, pointer: false, signed, array: None, fields: Vec::new() }
+                VarType { typeName: "int64_t".to_string(), size: ptrSize, pointer: false, signed: false, array: None, fields: Vec::new() }
             };
 
             self.paramTypes.insert(iu, vt);
@@ -740,7 +1171,8 @@ impl<'a> Decomp<'a> {
             if size == 0 || size > 8 {
                 size = ptrSize;
             }
-            let signed = self.localSigned.contains(&c);
+            let unsigned = self.localUnsigned.contains(&c);
+            let signed = self.localSigned.contains(&c) && !unsigned;
             let lfields: Vec<(i64, u8)> = self.fieldAccesses.get(&c).map(|m| m.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default();
             let vt = if let Some(elem) = self.localPointer.get(&c).copied() {
                 if lfields.len() >= 2 && !isArrayLayout(&lfields) {
@@ -773,12 +1205,41 @@ impl<'a> Decomp<'a> {
                     let sz = end.clamp(1, 255) as u8;
                     VarType { typeName: "anonymous struct".to_string(), size: sz, pointer: false, signed, array: None, fields: list }
                 } else {
-                    VarType { typeName: intTypeName(size, signed), size, pointer: false, signed, array: None, fields: Vec::new() }
+                    let vt = self.scalarVarType(size, signed, unsigned);
+                    VarType { typeName: vt.typeName, size, pointer: false, signed: vt.signed, array: None, fields: Vec::new() }
                 }
             } else {
-                VarType { typeName: intTypeName(size, signed), size, pointer: false, signed, array: None, fields: Vec::new() }
+                self.scalarVarType(size, signed, unsigned)
             };
             self.localTypes.insert(c, vt);
+        }
+
+        let mut localUpd: Vec<(i64, VarType)> = Vec::new();
+        let noteLocalType = |d: &Decomp<'a>, s: &Stmt, out: &mut Vec<(i64, VarType)>| {
+            if let Stmt::Assign(LVal::Frame(c), rhs) = s {
+                let ty = match d.quickSpecialType(rhs) { Some(t) => t, None => return };
+                let cur = d.localTypes.get(c);
+                let plainInt = cur.map(|t| !t.pointer && t.array.is_none() && t.fields.is_empty() && (t.typeName.starts_with("int") || t.typeName.starts_with("uint"))).unwrap_or(false);
+                if plainInt && !out.iter().any(|(k, _)| k == c) {
+                    out.push((*c, ty));
+                }
+            }
+        };
+        for stmts in stmtsOut {
+            for t in stmts {
+                noteLocalType(self, &t.stmt, &mut localUpd);
+                if let Stmt::If(_, inner) = &t.stmt {
+                    for s in inner { noteLocalType(self, s, &mut localUpd); }
+                }
+            }
+        }
+        for map in edgeOut {
+            for list in map.values() {
+                for t in list { noteLocalType(self, &t.stmt, &mut localUpd); }
+            }
+        }
+        for (c, ty) in localUpd {
+            self.localTypes.insert(c, ty);
         }
 
         for _round in 0..4 {
@@ -832,8 +1293,6 @@ impl<'a> Decomp<'a> {
             }
         }
 
-        // Temporaries used as memory bases carry pointer evidence; recover
-        // their pointer or struct-pointer type after the assignment pass.
         let tkeys: Vec<String> = self.tempPointer.keys().cloned().collect();
         for n in tkeys {
             let elem = self.tempPointer.get(&n).copied().unwrap_or(0);
@@ -862,7 +1321,7 @@ impl<'a> Decomp<'a> {
             for stmts in stmtsOut {
                 for t in stmts {
                     if let Stmt::Return(Some(e)) = &t.stmt {
-                        found = Some(self.exprTypeName(e));
+                        found = Some(self.returnExprTypeName(e));
                         break;
                     }
                 }
@@ -888,19 +1347,66 @@ impl<'a> Decomp<'a> {
             found
         };
         self.returnType = match ret {
-            Some(t) if !t.is_empty() => t,
-            _ => if self.f.frame.returnsValue { "int64_t".to_string() } else { "void".to_string() },
+            Some(t) if !t.is_empty() => {
+                let numeric = t == "void" || t == "float" || t == "double" || t.starts_with("int") || t.starts_with("uint");
+                if self.fpReturnWidth > 0 && numeric {
+                    fpTypeName(self.fpReturnWidth).to_string()
+                } else {
+                    t
+                }
+            }
+            _ => if self.fpReturnWidth > 0 {
+                fpTypeName(self.fpReturnWidth).to_string()
+            } else if self.f.frame.returnsValue {
+                "int64_t".to_string()
+            } else {
+                "void".to_string()
+            },
         };
     }
 
     pub(super) fn exprTypeName(&self, e: &Expr) -> String {
         match e {
             Expr::Param(i) => self.paramTypes.get(i).map(|t| t.typeName.clone()).unwrap_or_else(|| "int64_t".to_string()),
-            Expr::Reg(n) => self.tempTypes.get(n).map(|t| t.typeName.clone()).unwrap_or_else(|| "int64_t".to_string()),
+            Expr::Reg(n) => self.tempTypes.get(n).map(|t| t.typeName.clone()).unwrap_or_else(|| self.typeForExpr(e, self.ptr as u8).typeName),
             _ => self.typeForExpr(e, self.ptr as u8).typeName,
         }
     }
 
+    fn returnExprTypeName(&self, e: &Expr) -> String {
+        if let Expr::Trunc(w, inner) = e {
+            if *w > 0 && *w < self.ptr as u8 {
+                if let Expr::Reg(n) = inner.as_ref() {
+                    if !self.tempSigned.contains(n) && !self.tempUnsigned.contains(n) {
+                        return if self.ptr == 8 { "int64_t".into() } else { "int32_t".into() };
+                    }
+                }
+            }
+        }
+        let t = self.exprTypeName(e);
+        if t == "uint64_t" {
+            if let Expr::Reg(n) = e {
+                if !self.tempUnsigned.contains(n) {
+                    return "int64_t".into();
+                }
+            }
+        }
+        t
+    }
+
+}
+
+pub(super) fn fpTypeName(width: u8) -> &'static str {
+    if width == 4 { "float" } else { "double" }
+}
+
+pub(super) fn fpVarType(width: u8) -> VarType {
+    if width == 16 || width == 32 {
+        VarType { typeName: scalarTypeName(width), size: width, pointer: false, signed: false, array: None, fields: Vec::new() }
+    } else {
+        let w = if width == 4 { 4 } else { 8 };
+        VarType { typeName: fpTypeName(w).into(), size: w, pointer: false, signed: false, array: None, fields: Vec::new() }
+    }
 }
 
 pub(super) fn scalarTypeName(size: u8) -> String {

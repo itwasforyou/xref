@@ -75,7 +75,6 @@ async fn disasm(address: u64, count: u32, path: String, hash: String, state: tau
             return Err("The loaded binary changed.".into());
         }
 
-        // A count of zero asks for all instructions in the function.
         let count = if count == 0 { 1_000_000 } else { (count as usize).clamp(1, 4096) };
 
         Ok(session.disasm(address, count))

@@ -70,9 +70,7 @@ pub enum Op {
     Xchg,
     Adc,
     Sbb,
-    /// Modeled SIMD/FP register-level instruction (mnemonic carries the operation).
     Simd,
-    /// Modeled scalar intrinsic or system instruction (bit ops, flags, string ops, ...).
     Intrinsic,
 }
 

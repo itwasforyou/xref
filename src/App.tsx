@@ -11,7 +11,6 @@ import { CommandPalette } from './widgets/CommandPalette';
 import { SettingsDialog } from './dialogs/SettingsDialog';
 import { Toasts } from './common/Toasts';
 
-// ActivityBar shows Pseudocode before Search, but the feature shortcuts keep the original order.
 const shortcutOrder: Activity[] = ['symbols', 'strings', 'sections', 'imports', 'search', 'pseudocode'];
 
 function Shell() {

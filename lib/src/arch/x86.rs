@@ -905,6 +905,12 @@ impl<'a> Dec<'a> {
         self.mk(name, ops, Op::Simd, None, Flow::Next, None, ptr)
     }
 
+    fn otherSimdInsn(&self, name: &str, ops: Vec<Operand>, ptr: Option<u8>) -> Insn {
+        let mut insn = self.simdInsn(name, ops, ptr);
+        insn.op = Op::Other;
+        insn
+    }
+
     fn intrinInsn(&self, name: &str, ops: Vec<Operand>, ptr: Option<u8>) -> Insn {
         self.mk(name, ops, Op::Intrinsic, None, Flow::Next, None, ptr)
     }
@@ -933,10 +939,9 @@ impl<'a> Dec<'a> {
         }
     }
 
-    // Decodes one legacy SSE / MMX / SSSE3 / SSE4 opcode after the 0F escape.
     fn legacySimd(&mut self, op2: u8) -> Result<Option<Insn>, String> {
         let k = self.sseK();
-        let osz = self.osz();
+        let gprOsz = if self.rex & 8 != 0 { 8 } else { 4 };
 
         match op2 {
             0x10 | 0x11 => {
@@ -1002,34 +1007,58 @@ impl<'a> Dec<'a> {
                 Ok(Some(self.simd2(name, 16)?))
             }
             0x28 | 0x29 => {
+                if k > 1 {
+                    return Ok(None);
+                }
                 let name = if k == 1 { "movapd" } else { "movaps" };
                 if op2 == 0x28 { Ok(Some(self.simdLoad(name, 16)?)) } else { Ok(Some(self.simdStore(name, 16)?)) }
             }
             0x2a => {
-                let sz = if self.rex & 8 != 0 { 8 } else { 4 };
-                let (reg, rm) = self.modrm(sz)?;
-                let name = if k == 2 { "cvtsi2ss" } else if k == 3 { "cvtsi2sd" } else { "cvtpi2ps" };
-                let ps = if matches!(rm, Operand::Mem(_)) { Some(sz) } else { None };
-                Ok(Some(self.simdInsn(name, vec![Operand::Reg(self.regName(reg, 16)), rm], ps)))
+                if k <= 1 {
+                    let (reg, rm) = self.vecModrm(8)?;
+                    let rm = Self::mmxOperand(rm);
+                    let name = if k == 0 { "cvtpi2ps" } else { "cvtpi2pd" };
+                    let ps = if matches!(rm, Operand::Mem(_)) { Some(8) } else { None };
+                    Ok(Some(self.simdInsn(name, vec![Operand::Reg(self.regName(reg, 16)), rm], ps)))
+                } else {
+                    let sz = if self.rex & 8 != 0 { 8 } else { 4 };
+                    let (reg, rm) = self.modrm(sz)?;
+                    let name = if k == 2 { "cvtsi2ss" } else { "cvtsi2sd" };
+                    let ps = if matches!(rm, Operand::Mem(_)) { Some(sz) } else { None };
+                    Ok(Some(self.simdInsn(name, vec![Operand::Reg(self.regName(reg, 16)), rm], ps)))
+                }
             }
             0x2b => {
+                if k > 1 {
+                    return Ok(None);
+                }
                 let name = if k == 1 { "movntpd" } else { "movntps" };
                 Ok(Some(self.simdStore(name, 16)?))
             }
             0x2c | 0x2d => {
-                if k != 2 && k != 3 {
-                    return Ok(None);
+                if k <= 1 {
+                    let ms = if k == 1 { 16u8 } else { 8 };
+                    let (reg, rm) = self.vecModrm(ms)?;
+                    let name = match (op2, k) {
+                        (0x2c, 0) => "cvttps2pi",
+                        (0x2c, _) => "cvttpd2pi",
+                        (_, 0) => "cvtps2pi",
+                        _ => "cvtpd2pi",
+                    };
+                    let ps = if matches!(rm, Operand::Mem(_)) { Some(ms) } else { None };
+                    Ok(Some(self.simdInsn(name, vec![Operand::Reg(Self::mmxReg(reg)), rm], ps)))
+                } else {
+                    let ms = if k == 2 { 4u8 } else { 8 };
+                    let (reg, rm) = self.vecModrm(ms)?;
+                    let name = match (op2, k) {
+                        (0x2c, 2) => "cvttss2si",
+                        (0x2c, _) => "cvttsd2si",
+                        (_, 2) => "cvtss2si",
+                        _ => "cvtsd2si",
+                    };
+                    let ps = if matches!(rm, Operand::Mem(_)) { Some(ms) } else { None };
+                    Ok(Some(self.intrinInsn(name, vec![Operand::Reg(self.regName(reg, gprOsz)), rm], ps)))
                 }
-                let ms = if k == 2 { 4u8 } else { 8 };
-                let (reg, rm) = self.vecModrm(ms)?;
-                let name = match (op2, k) {
-                    (0x2c, 2) => "cvttss2si",
-                    (0x2c, _) => "cvttsd2si",
-                    (_, 2) => "cvtss2si",
-                    _ => "cvtsd2si",
-                };
-                let ps = if matches!(rm, Operand::Mem(_)) { Some(ms) } else { None };
-                Ok(Some(self.intrinInsn(name, vec![Operand::Reg(self.regName(reg, osz)), rm], ps)))
             }
             0x2e | 0x2f => {
                 if k > 1 {
@@ -1044,15 +1073,18 @@ impl<'a> Dec<'a> {
                     _ => "comisd",
                 };
                 let ps = if matches!(rm, Operand::Mem(_)) { Some(ms) } else { None };
-                Ok(Some(self.intrinInsn(name, vec![Operand::Reg(self.regName(reg, 16)), rm], ps)))
+                Ok(Some(self.simdInsn(name, vec![Operand::Reg(self.regName(reg, 16)), rm], ps)))
             }
             0x50 => {
                 if k > 1 {
                     return Ok(None);
                 }
                 let (reg, rm) = self.vecModrm(16)?;
+                if matches!(rm, Operand::Mem(_)) {
+                    return Err("Invalid movmskps/pd memory source.".into());
+                }
                 let name = if k == 0 { "movmskps" } else { "movmskpd" };
-                Ok(Some(self.intrinInsn(name, vec![Operand::Reg(self.regName(reg, osz)), rm], None)))
+                Ok(Some(self.intrinInsn(name, vec![Operand::Reg(self.regName(reg, gprOsz)), rm], None)))
             }
             0x51..=0x5f => {
                 let Some((name, ms, unary)) = Self::sseAluInfo(op2, k) else { return Ok(None); };
@@ -1277,7 +1309,8 @@ impl<'a> Dec<'a> {
             }
             0xe6 => {
                 let name = match k { 1 => "cvttpd2dq", 2 => "cvtdq2pd", 3 => "cvtpd2dq", _ => return Ok(None) };
-                Ok(Some(self.simd2(name, 16)?))
+                let ms = if k == 2 { 8 } else { 16 };
+                Ok(Some(self.simd2(name, ms)?))
             }
             0xe7 => {
                 if k == 1 {
@@ -1479,7 +1512,6 @@ impl<'a> Dec<'a> {
         }
     }
 
-    // 0F 38 / 0F 3A maps; VEX forms share this code through `v`.
     fn simdMap(&mut self, is3a: bool, v: Option<Vex>) -> Result<Insn, String> {
         let op3 = self.byte()?;
 
@@ -1558,7 +1590,6 @@ impl<'a> Dec<'a> {
         }
 
         if v.is_some() {
-            // VEX-encoded SSSE3 / SSE4.1 / AES instructions.
             let packed: Option<(&'static str, u8)> = match op3 {
                 0x00 => Some(("pshufb", 0)), 0x01 => Some(("phaddw", 0)), 0x02 => Some(("phaddd", 0)), 0x03 => Some(("phaddsw", 0)),
                 0x04 => Some(("pmaddubsw", 0)), 0x05 => Some(("phsubw", 0)), 0x06 => Some(("phsubd", 0)), 0x07 => Some(("phsubsw", 0)),
@@ -1576,6 +1607,33 @@ impl<'a> Dec<'a> {
                 _ => None,
             };
             let Some(vv) = &v else { unreachable!() };
+
+            if vv.pp == 1 {
+                match op3 {
+                    0x18 => return self.vexBroadcast("vbroadcastss", vv, 4),
+                    0x19 => return self.vexBroadcast("vbroadcastsd", vv, 8),
+                    0x1a => return self.vexBroadcast("vbroadcastf128", vv, 16),
+                    0x5a => return self.vexBroadcast("vbroadcasti128", vv, 16),
+                    0x58 => return self.vexBroadcast("vpbroadcastd", vv, 4),
+                    0x59 => return self.vexBroadcast("vpbroadcastq", vv, 8),
+                    0x78 => return self.vexBroadcast("vpbroadcastb", vv, 1),
+                    0x79 => return self.vexBroadcast("vpbroadcastw", vv, 2),
+                    0x16 => return self.vexBinOther("vpermps", vv, 0),
+                    0x36 => return self.vexBinOther("vpermd", vv, 0),
+                    0x0c => return self.vexBinOther("vpermilps", vv, 0),
+                    0x0d => return self.vexBinOther("vpermilpd", vv, 0),
+                    0x45 => {
+                        let name = if self.rex & 8 != 0 { "vpsrlvq" } else { "vpsrlvd" };
+                        return self.vexBinOther(name, vv, 0);
+                    }
+                    0x46 if self.rex & 8 == 0 => return self.vexBinOther("vpsravd", vv, 0),
+                    0x47 => {
+                        let name = if self.rex & 8 != 0 { "vpsllvq" } else { "vpsllvd" };
+                        return self.vexBinOther(name, vv, 0);
+                    }
+                    _ => {}
+                }
+            }
 
             if op3 == 0x17 {
                 let (reg, rm) = self.modrm(vsz)?;
@@ -1663,6 +1721,32 @@ impl<'a> Dec<'a> {
                 let ps = if matches!(rm, Operand::Mem(_)) { Some(osz) } else { None };
                 return Ok(self.intrinInsn("rorx", vec![Operand::Reg(self.regName(reg, osz)), rm, Operand::Imm(imm)], ps));
             }
+
+            if vv.pp == 1 {
+                let w1 = self.rex & 8 != 0;
+                let vsz = if vv.l { 32u8 } else { 16u8 };
+
+                match op3 {
+                    0x00 if w1 => return self.vexImmOp("vpermq", vv, true, vsz, vsz),
+                    0x01 if w1 => return self.vexImmOp("vpermpd", vv, true, vsz, vsz),
+                    0x02 if !w1 => return self.vexImmOp("vpblendd", vv, false, vsz, vsz),
+                    0x04 if !w1 => return self.vexImmOp("vpermilps", vv, true, vsz, vsz),
+                    0x05 if !w1 => return self.vexImmOp("vpermilpd", vv, true, vsz, vsz),
+                    0x06 if !w1 => return self.vexImmOp("vperm2f128", vv, false, vsz, vsz),
+                    0x0c if !w1 => return self.vexImmOp("vblendps", vv, false, vsz, vsz),
+                    0x0d if !w1 => return self.vexImmOp("vblendpd", vv, false, vsz, vsz),
+                    0x0e if !w1 => return self.vexImmOp("vpblendw", vv, false, vsz, vsz),
+                    0x18 => return self.vexImmOp("vinsertf128", vv, false, 16, 16),
+                    0x19 => return self.vexExtract128("vextractf128", vv),
+                    0x38 => return self.vexImmOp("vinserti128", vv, false, 16, 16),
+                    0x39 => return self.vexExtract128("vextracti128", vv),
+                    0x46 if !w1 => return self.vexImmOp("vperm2i128", vv, false, vsz, vsz),
+                    0x4a if !w1 => return self.vexBlendV("vblendvps", vv),
+                    0x4b if !w1 => return self.vexBlendV("vblendvpd", vv),
+                    0x4c if !w1 => return self.vexBlendV("vpblendvb", vv),
+                    _ => {}
+                }
+            }
         }
 
         let unary = matches!(op3, 0x08..=0x0b | 0xdf);
@@ -1681,7 +1765,6 @@ impl<'a> Dec<'a> {
 
         if known {
             if immIntrin {
-                // PEXTRB/W/D/Q, EXTRACTPS, PCMPESTR*, PCMPISTR*: ModRM.reg = xmm source, r/m = destination.
                 let (reg, mut rm) = self.modrm(4)?;
                 if let Operand::Mem(m) = &mut rm {
                     m.size = match op3 {
@@ -1790,6 +1873,23 @@ impl<'a> Dec<'a> {
         Ok(self.simdInsn(name, vec![self.vexVec(reg, v), self.vexVec(v.vvvv, v), rm], ps))
     }
 
+    fn vexBinOther(&mut self, name: &str, v: &Vex, memSize: u8) -> Result<Insn, String> {
+        let mut insn = self.vexBin(name, v, memSize)?;
+        insn.op = Op::Other;
+        Ok(insn)
+    }
+
+    fn vexScalarBin(&mut self, name: &str, v: &Vex, memSize: u8) -> Result<Insn, String> {
+        let (reg, mut rm) = self.modrm(16)?;
+        if let Operand::Mem(m) = &mut rm {
+            m.size = memSize;
+        }
+        let ps = if matches!(rm, Operand::Mem(_)) { Some(memSize) } else { None };
+        let dst = Operand::Reg(self.regName(reg, 16));
+        let src1 = Operand::Reg(self.regName(v.vvvv, 16));
+        Ok(self.simdInsn(name, vec![dst, src1, rm], ps))
+    }
+
     fn vexUnary(&mut self, name: &str, v: &Vex, memSize: u8) -> Result<Insn, String> {
         let vsz = if v.l { 32 } else { 16 };
         let (reg, mut rm) = self.modrm(vsz)?;
@@ -1799,6 +1899,55 @@ impl<'a> Dec<'a> {
         }
         let ps = if matches!(rm, Operand::Mem(_)) { Some(ms) } else { None };
         Ok(self.simdInsn(name, vec![self.vexVec(reg, v), rm], ps))
+    }
+
+    fn vexBroadcast(&mut self, name: &str, v: &Vex, elemSize: u8) -> Result<Insn, String> {
+        let (reg, mut rm) = self.modrm(16)?;
+        if let Operand::Mem(m) = &mut rm {
+            m.size = elemSize;
+        }
+        let ps = if matches!(rm, Operand::Mem(_)) { Some(elemSize) } else { None };
+        Ok(self.otherSimdInsn(name, vec![self.vexVec(reg, v), rm], ps))
+    }
+
+    fn vexImmOp(&mut self, name: &str, v: &Vex, unary: bool, rmSize: u8, memSize: u8) -> Result<Insn, String> {
+        let (reg, mut rm) = self.modrm(rmSize)?;
+        if let Operand::Mem(m) = &mut rm {
+            m.size = memSize;
+        }
+        let imm = self.byte()? as i64;
+        let ps = if matches!(rm, Operand::Mem(_)) { Some(memSize) } else { None };
+        let mut ops = vec![self.vexVec(reg, v)];
+        if !unary {
+            ops.push(self.vexVec(v.vvvv, v));
+        }
+        ops.push(rm);
+        ops.push(Operand::Imm(imm));
+        Ok(self.otherSimdInsn(name, ops, ps))
+    }
+
+    fn vexExtract128(&mut self, name: &str, _v: &Vex) -> Result<Insn, String> {
+        let (reg, mut rm) = self.modrm(16)?;
+        if let Operand::Mem(m) = &mut rm {
+            m.size = 16;
+        }
+        let imm = self.byte()? as i64;
+        let ps = if matches!(rm, Operand::Mem(_)) { Some(16) } else { None };
+        let src = Operand::Reg(self.regName(reg, 32));
+        Ok(self.otherSimdInsn(name, vec![rm, src, Operand::Imm(imm)], ps))
+    }
+
+    fn vexBlendV(&mut self, name: &str, v: &Vex) -> Result<Insn, String> {
+        let vsz = if v.l { 32 } else { 16 };
+        let (reg, mut rm) = self.modrm(vsz)?;
+        if let Operand::Mem(m) = &mut rm {
+            m.size = vsz;
+        }
+        let imm = self.byte()?;
+        let mask = (imm >> 4) & 0xf;
+        let ps = if matches!(rm, Operand::Mem(_)) { Some(vsz) } else { None };
+        let ops = vec![self.vexVec(reg, v), self.vexVec(v.vvvv, v), rm, self.vexVec(mask, v)];
+        Ok(self.otherSimdInsn(name, ops, ps))
     }
 
     fn vexMov(&mut self, name: &str, v: &Vex, load: bool, memSize: u8) -> Result<Insn, String> {
@@ -1816,7 +1965,7 @@ impl<'a> Dec<'a> {
 
     fn vexMap1(&mut self, v: &Vex, opc: u8) -> Result<Insn, String> {
         let vsz = if v.l { 32 } else { 16 };
-        let osz = self.osz();
+        let gprOsz = if self.rex & 8 != 0 { 8 } else { 4 };
         let k = v.pp;
 
         match opc {
@@ -1828,42 +1977,51 @@ impl<'a> Dec<'a> {
             }
             0x10 | 0x11 => {
                 let name = match k { 0 => "vmovups", 1 => "vmovupd", 2 => "vmovss", _ => "vmovsd" };
-                let ms = match k { 2 => 4u8, 3 => 8, _ => 0 };
-                if opc == 0x10 && k >= 2 {
-                    let realms = if ms == 0 { vsz } else { ms };
-                    let (reg, mut rm) = self.modrm(vsz)?;
-                    if let Operand::Mem(m) = &mut rm {
-                        m.size = realms;
+                if k >= 2 {
+                    let ms = if k == 2 { 4u8 } else { 8 };
+                    if opc == 0x11 {
+                        let (reg, mut rm) = self.modrm(16)?;
+                        if let Operand::Mem(m) = &mut rm { m.size = ms; }
+                        let ps = if matches!(rm, Operand::Mem(_)) { Some(ms) } else { None };
+                        let src = Operand::Reg(self.regName(reg, 16));
+                        return Ok(self.mk(name, vec![rm, src], Op::Mov, None, Flow::Next, None, ps));
                     }
+                    let (reg, mut rm) = self.modrm(16)?;
+                    if let Operand::Mem(m) = &mut rm { m.size = ms; }
+                    let dst = Operand::Reg(self.regName(reg, 16));
                     if matches!(rm, Operand::Reg(_)) {
-                        return Ok(self.simdInsn(name, vec![self.vexVec(reg, v), self.vexVec(v.vvvv, v), rm], None));
+                        let src1 = Operand::Reg(self.regName(v.vvvv, 16));
+                        return Ok(self.simdInsn(name, vec![dst, src1, rm], None));
                     }
-                    let ps = Some(realms);
-                    return Ok(self.mk(name, vec![self.vexVec(reg, v), rm], Op::Mov, None, Flow::Next, None, ps));
+                    let ps = Some(ms);
+                    return Ok(self.mk(name, vec![dst, rm], Op::Mov, None, Flow::Next, None, ps));
                 }
-                self.vexMov(name, v, opc == 0x10, ms)
+                self.vexMov(name, v, opc == 0x10, 0)
             }
             0x28 | 0x29 => {
                 let name = if k == 1 { "vmovapd" } else { "vmovaps" };
                 self.vexMov(name, v, opc == 0x28, 0)
             }
             0x2b => {
+                if k > 1 { return self.unknown1f(opc); }
                 let name = if k == 1 { "vmovntpd" } else { "vmovntps" };
                 self.vexMov(name, v, false, 0)
             }
             0x2a => {
+                if k != 2 && k != 3 { return self.unknown1f(opc); }
                 let sz = if self.rex & 8 != 0 { 8 } else { 4 };
                 let (reg, rm) = self.modrm(sz)?;
-                let name = if k == 2 { "vcvtsi2ss" } else if k == 3 { "vcvtsi2sd" } else { "vcvtpi2ps" };
+                let name = if k == 2 { "vcvtsi2ss" } else { "vcvtsi2sd" };
                 let ps = if matches!(rm, Operand::Mem(_)) { Some(sz) } else { None };
-                Ok(self.simdInsn(name, vec![self.vexVec(reg, v), self.vexVec(v.vvvv, v), rm], ps))
+                let dst = Operand::Reg(self.regName(reg, 16));
+                let src1 = Operand::Reg(self.regName(v.vvvv, 16));
+                Ok(self.simdInsn(name, vec![dst, src1, rm], ps))
             }
             0x2c | 0x2d => {
+                if k != 2 && k != 3 { return self.unknown1f(opc); }
                 let ms = if k == 2 { 4u8 } else { 8 };
-                let (reg, mut rm) = self.modrm(vsz)?;
-                if let Operand::Mem(m) = &mut rm {
-                    m.size = ms;
-                }
+                let (reg, mut rm) = self.modrm(16)?;
+                if let Operand::Mem(m) = &mut rm { m.size = ms; }
                 let name = match (opc, k) {
                     (0x2c, 2) => "vcvttss2si",
                     (0x2c, _) => "vcvttsd2si",
@@ -1871,14 +2029,13 @@ impl<'a> Dec<'a> {
                     _ => "vcvtsd2si",
                 };
                 let ps = if matches!(rm, Operand::Mem(_)) { Some(ms) } else { None };
-                Ok(self.intrinInsn(name, vec![Operand::Reg(self.regName(reg, osz)), rm], ps))
+                Ok(self.intrinInsn(name, vec![Operand::Reg(self.regName(reg, gprOsz)), rm], ps))
             }
             0x2e | 0x2f => {
+                if k > 1 { return self.unknown1f(opc); }
                 let ms = if k == 0 { 4u8 } else { 8 };
-                let (reg, mut rm) = self.modrm(vsz)?;
-                if let Operand::Mem(m) = &mut rm {
-                    m.size = ms;
-                }
+                let (reg, mut rm) = self.modrm(16)?;
+                if let Operand::Mem(m) = &mut rm { m.size = ms; }
                 let name = match (opc, k) {
                     (0x2e, 0) => "vucomiss",
                     (0x2e, _) => "vucomisd",
@@ -1886,16 +2043,38 @@ impl<'a> Dec<'a> {
                     _ => "vcomisd",
                 };
                 let ps = if matches!(rm, Operand::Mem(_)) { Some(ms) } else { None };
-                Ok(self.intrinInsn(name, vec![self.vexVec(reg, v), rm], ps))
+                Ok(self.simdInsn(name, vec![Operand::Reg(self.regName(reg, 16)), rm], ps))
             }
             0x50 => {
+                if k > 1 { return self.unknown1f(opc); }
                 let (reg, rm) = self.modrm(vsz)?;
+                if matches!(rm, Operand::Mem(_)) {
+                    return Err("Invalid vmovmskps/pd memory source.".into());
+                }
                 let name = if k == 0 { "vmovmskps" } else { "vmovmskpd" };
-                Ok(self.intrinInsn(name, vec![Operand::Reg(self.regName(reg, osz)), rm], None))
+                Ok(self.intrinInsn(name, vec![Operand::Reg(self.regName(reg, gprOsz)), rm], None))
             }
             0x51..=0x5f => {
                 let Some((base, ms, unary)) = Self::sseAluInfo(opc, k) else { return Err(format!("Unknown VEX opcode 0x{:02x}.", opc)); };
                 let name = format!("v{}", base);
+                let scalar = k >= 2 && opc != 0x5b;
+                if scalar {
+                    return self.vexScalarBin(&name, v, ms);
+                }
+                if opc == 0x5a && k == 0 && v.l {
+                    let (reg, mut rm) = self.modrm(16)?;
+                    if let Operand::Mem(m) = &mut rm { m.size = 16; }
+                    let ps = if matches!(rm, Operand::Mem(_)) { Some(16) } else { None };
+                    let dst = Operand::Reg(self.regName(reg, 32));
+                    return Ok(self.simdInsn(&name, vec![dst, rm], ps));
+                }
+                if opc == 0x5a && k == 1 && v.l {
+                    let (reg, mut rm) = self.modrm(32)?;
+                    if let Operand::Mem(m) = &mut rm { m.size = 32; }
+                    let ps = if matches!(rm, Operand::Mem(_)) { Some(32) } else { None };
+                    let dst = Operand::Reg(self.regName(reg, 16));
+                    return Ok(self.simdInsn(&name, vec![dst, rm], ps));
+                }
                 let m2 = if ms == 16 { 0 } else { ms };
                 if unary {
                     self.vexUnary(&name, v, m2)
@@ -1918,7 +2097,8 @@ impl<'a> Dec<'a> {
                 let (reg, rm) = self.modrm(sz)?;
                 let name = if sz == 8 { "vmovq" } else { "vmovd" };
                 let ps = if matches!(rm, Operand::Mem(_)) { Some(sz) } else { None };
-                Ok(self.mk(name, vec![self.vexVec(reg, v), rm], Op::Mov, None, Flow::Next, None, ps))
+                let dst = Operand::Reg(self.regName(reg, 16));
+                Ok(self.mk(name, vec![dst, rm], Op::Mov, None, Flow::Next, None, ps))
             }
             0x6f => {
                 let name = match k { 1 => "vmovdqa", 2 => "vmovdqu", _ => return self.unknown1f(opc) };
@@ -1929,7 +2109,8 @@ impl<'a> Dec<'a> {
                 self.vexMov(name, v, false, 0)
             }
             0x70 => {
-                let name = match k { 0 => "vpshufw", 1 => "vpshufd", 2 => "vpshuflw", _ => "vpshufhw" };
+                if k == 0 { return self.unknown1f(opc); }
+                let name = match k { 1 => "vpshufd", 2 => "vpshuflw", _ => "vpshufhw" };
                 let (reg, rm) = self.modrm(vsz)?;
                 let imm = self.byte()? as i64;
                 let ps = if matches!(rm, Operand::Mem(_)) { Some(vsz) } else { None };
@@ -1960,43 +2141,49 @@ impl<'a> Dec<'a> {
             }
             0x7e => {
                 if k == 2 {
-                    let (reg, rm) = self.modrm(vsz)?;
-                    let mut rm = rm;
-                    if let Operand::Mem(m) = &mut rm {
-                        m.size = 8;
-                    }
+                    let (reg, mut rm) = self.modrm(16)?;
+                    if let Operand::Mem(m) = &mut rm { m.size = 8; }
                     let ps = if matches!(rm, Operand::Mem(_)) { Some(8) } else { None };
-                    return Ok(self.mk("vmovq", vec![self.vexVec(reg, v), rm], Op::Mov, None, Flow::Next, None, ps));
+                    let dst = Operand::Reg(self.regName(reg, 16));
+                    return Ok(self.mk("vmovq", vec![dst, rm], Op::Mov, None, Flow::Next, None, ps));
                 }
+                if k != 1 { return self.unknown1f(opc); }
                 let sz = if self.rex & 8 != 0 { 8 } else { 4 };
                 let (reg, rm) = self.modrm(sz)?;
                 let name = if sz == 8 { "vmovq" } else { "vmovd" };
                 let ps = if matches!(rm, Operand::Mem(_)) { Some(sz) } else { None };
-                Ok(self.mk(name, vec![rm, self.vexVec(reg, v)], Op::Mov, None, Flow::Next, None, ps))
+                let src = Operand::Reg(self.regName(reg, 16));
+                Ok(self.mk(name, vec![rm, src], Op::Mov, None, Flow::Next, None, ps))
             }
             0xc2 => {
                 let name = match k { 0 => "vcmpps", 1 => "vcmppd", 2 => "vcmpss", _ => "vcmpsd" };
-                let ms = if k < 2 { 0 } else if k == 2 { 4 } else { 8 };
-                let (reg, mut rm) = self.modrm(vsz)?;
-                let memsz = if ms == 0 { vsz } else { ms };
-                if let Operand::Mem(m) = &mut rm {
-                    m.size = memsz;
+                if k >= 2 {
+                    let ms = if k == 2 { 4u8 } else { 8 };
+                    let (reg, mut rm) = self.modrm(16)?;
+                    if let Operand::Mem(m) = &mut rm { m.size = ms; }
+                    let imm = self.byte()? as i64;
+                    let ps = if matches!(rm, Operand::Mem(_)) { Some(ms) } else { None };
+                    let dst = Operand::Reg(self.regName(reg, 16));
+                    let src1 = Operand::Reg(self.regName(v.vvvv, 16));
+                    return Ok(self.simdInsn(name, vec![dst, src1, rm, Operand::Imm(imm)], ps));
                 }
+                let (reg, mut rm) = self.modrm(vsz)?;
+                if let Operand::Mem(m) = &mut rm { m.size = vsz; }
                 let imm = self.byte()? as i64;
-                let ps = if matches!(rm, Operand::Mem(_)) { Some(memsz) } else { None };
+                let ps = if matches!(rm, Operand::Mem(_)) { Some(vsz) } else { None };
                 Ok(self.simdInsn(name, vec![self.vexVec(reg, v), self.vexVec(v.vvvv, v), rm, Operand::Imm(imm)], ps))
             }
             0xc4 => {
                 let (reg, mut rm) = self.modrm(4)?;
-                if let Operand::Mem(m) = &mut rm {
-                    m.size = 2;
-                }
+                if let Operand::Mem(m) = &mut rm { m.size = 2; }
                 let imm = self.byte()? as i64;
                 let ps = if matches!(rm, Operand::Mem(_)) { Some(2) } else { None };
-                Ok(self.simdInsn("vpinsrw", vec![self.vexVec(reg, v), self.vexVec(v.vvvv, v), rm, Operand::Imm(imm)], ps))
+                let dst = Operand::Reg(self.regName(reg, 16));
+                let src1 = Operand::Reg(self.regName(v.vvvv, 16));
+                Ok(self.simdInsn("vpinsrw", vec![dst, src1, rm, Operand::Imm(imm)], ps))
             }
             0xc5 => {
-                let (reg, rm) = self.modrm(vsz)?;
+                let (reg, rm) = self.modrm(16)?;
                 if matches!(rm, Operand::Mem(_)) {
                     return Err("Invalid vpextrw memory source.".into());
                 }
@@ -2043,12 +2230,11 @@ impl<'a> Dec<'a> {
             }
             0xd6 => {
                 if k == 1 {
-                    let (reg, mut rm) = self.modrm(vsz)?;
-                    if let Operand::Mem(m) = &mut rm {
-                        m.size = 8;
-                    }
+                    let (reg, mut rm) = self.modrm(16)?;
+                    if let Operand::Mem(m) = &mut rm { m.size = 8; }
                     let ps = if matches!(rm, Operand::Mem(_)) { Some(8) } else { None };
-                    Ok(self.mk("vmovq", vec![rm, self.vexVec(reg, v)], Op::Mov, None, Flow::Next, None, ps))
+                    let src = Operand::Reg(self.regName(reg, 16));
+                    Ok(self.mk("vmovq", vec![rm, src], Op::Mov, None, Flow::Next, None, ps))
                 } else {
                     self.unknown1f(opc)
                 }
@@ -2062,8 +2248,32 @@ impl<'a> Dec<'a> {
                 Ok(self.intrinInsn("vpmovmskb", vec![Operand::Reg(self.regName(reg, dw)), rm], None))
             }
             0xe6 => {
-                let name = match k { 1 => "vcvttpd2dq", 2 => "vcvtdq2pd", 3 => "vcvtpd2dq", _ => return self.unknown1f(opc) };
-                self.vexUnary(name, v, 0)
+                match k {
+                    1 | 3 => {
+                        let name = if k == 1 { "vcvttpd2dq" } else { "vcvtpd2dq" };
+                        if v.l {
+                            let (reg, mut rm) = self.modrm(32)?;
+                            if let Operand::Mem(m) = &mut rm { m.size = 32; }
+                            let ps = if matches!(rm, Operand::Mem(_)) { Some(32) } else { None };
+                            let dst = Operand::Reg(self.regName(reg, 16));
+                            Ok(self.simdInsn(name, vec![dst, rm], ps))
+                        } else {
+                            self.vexUnary(name, v, 0)
+                        }
+                    }
+                    2 => {
+                        if v.l {
+                            let (reg, mut rm) = self.modrm(16)?;
+                            if let Operand::Mem(m) = &mut rm { m.size = 16; }
+                            let ps = if matches!(rm, Operand::Mem(_)) { Some(16) } else { None };
+                            let dst = Operand::Reg(self.regName(reg, 32));
+                            Ok(self.simdInsn("vcvtdq2pd", vec![dst, rm], ps))
+                        } else {
+                            self.vexUnary("vcvtdq2pd", v, 8)
+                        }
+                    }
+                    _ => self.unknown1f(opc),
+                }
             }
             0xe7 => {
                 let name = if k == 1 { "vmovntdq" } else { "vmovntq" };
@@ -2094,7 +2304,6 @@ impl<'a> Dec<'a> {
         Ok(self.mk(&format!("vex1 {:02x}", opc), vec![rm], Op::Other, None, Flow::Next, None, None))
     }
 
-    // Decodes the x87 escape opcodes D8..DF with real mnemonics and operands.
     fn decodeFpu(&mut self, op: u8) -> Result<Insn, String> {
         let m = self.peek()?;
         let md = m >> 6;
@@ -2183,8 +2392,6 @@ impl<'a> Dec<'a> {
                             let n = ["faddp", "fmulp", "", "fcompp", "fsubrp", "fsubp"][reg as usize];
                             name = n.into();
                             if reg == 2 {
-                                // 0xDE D0..D7 is a reserved x87 encoding: keep an
-                                // explicit placeholder mnemonic instead of an empty one.
                                 name = format!("fpu_de_{:02x}", m);
                             } else if reg == 3 {
                                 if m == 0xd9 { name = "fcompp".into(); } else { name = format!("fpu_de_{:02x}", m); }
@@ -2211,7 +2418,6 @@ impl<'a> Dec<'a> {
             return Ok(self.mk(&name, ops, Op::Other, None, Flow::Next, None, None));
         }
 
-        // Memory forms.
         let (name, ms): (&str, u8) = match op {
             0xd8 => (["fadd", "fmul", "fcom", "fcomp", "fsub", "fsubr", "fdiv", "fdivr"][reg as usize], 4),
             0xd9 => match reg { 0 => ("fld", 4), 2 => ("fst", 4), 3 => ("fstp", 4), 4 => ("fldenv", 0), 5 => ("fldcw", 2), 6 => ("fnstenv", 0), _ => ("fnstcw", 2) },
@@ -2426,6 +2632,252 @@ mod tests {
 
         let e = decode(&[0x0f], 0, true);
         assert!(e.is_err());
+    }
+
+    #[test]
+    fn decodesAvx2BroadcastExtractAndBlend() {
+        let b = at(&[0xc4, 0xe2, 0x79, 0x58, 0xc1], 0);
+        assert_eq!((b.mnemonic.as_str(), b.operands.as_str(), b.op), ("vpbroadcastd", "xmm0, xmm1", Op::Other));
+        let b2 = at(&[0xc4, 0xe2, 0x7d, 0x58, 0xc1], 0);
+        assert_eq!(b2.operands, "ymm0, xmm1");
+        let b3 = at(&[0xc4, 0xe2, 0x79, 0x78, 0xc1], 0);
+        assert_eq!((b3.mnemonic.as_str(), b3.operands.as_str()), ("vpbroadcastb", "xmm0, xmm1"));
+        let b4 = at(&[0xc4, 0xe2, 0x79, 0x18, 0x01], 0);
+        assert_eq!((b4.mnemonic.as_str(), b4.operands.as_str()), ("vbroadcastss", "xmm0, dword ptr [rcx]"));
+
+        let e = at(&[0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0x01], 0);
+        assert_eq!((e.mnemonic.as_str(), e.operands.as_str(), e.op), ("vextracti128", "xmm1, ymm0, 1", Op::Other));
+        let i = at(&[0xc4, 0xe3, 0x7d, 0x38, 0xc1, 0x01], 0);
+        assert_eq!((i.mnemonic.as_str(), i.operands.as_str()), ("vinserti128", "ymm0, ymm0, xmm1, 1"));
+        let p = at(&[0xc4, 0xe3, 0x7d, 0x46, 0xc1, 0x01], 0);
+        assert_eq!((p.mnemonic.as_str(), p.operands.as_str()), ("vperm2i128", "ymm0, ymm0, ymm1, 1"));
+        let d = at(&[0xc4, 0xe2, 0x7d, 0x36, 0xc1], 0);
+        assert_eq!((d.mnemonic.as_str(), d.operands.as_str(), d.op), ("vpermd", "ymm0, ymm0, ymm1", Op::Other));
+        let q = at(&[0xc4, 0xe3, 0xfd, 0x00, 0xc1, 0x01], 0);
+        assert_eq!((q.mnemonic.as_str(), q.operands.as_str()), ("vpermq", "ymm0, ymm1, 1"));
+        let v = at(&[0xc4, 0xe3, 0x7d, 0x04, 0xc1, 0x01], 0);
+        assert_eq!((v.mnemonic.as_str(), v.operands.as_str()), ("vpermilps", "ymm0, ymm1, 1"));
+        let bl = at(&[0xc4, 0xe3, 0x7d, 0x4a, 0xc1, 0x20], 0);
+        assert_eq!((bl.mnemonic.as_str(), bl.operands.as_str()), ("vblendvps", "ymm0, ymm0, ymm1, ymm2"));
+    }
+
+    #[test]
+    fn decodesFloatingPointComparesAsSimd() {
+        let a = at(&[0x0f, 0x2e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str(), a.op), ("ucomiss", "xmm0, xmm1", Op::Simd));
+        let b = at(&[0x66, 0x0f, 0x2e, 0xc1], 0);
+        assert_eq!((b.mnemonic.as_str(), b.operands.as_str(), b.op), ("ucomisd", "xmm0, xmm1", Op::Simd));
+        let c = at(&[0xc5, 0xf8, 0x2e, 0xc1], 0);
+        assert_eq!((c.mnemonic.as_str(), c.operands.as_str(), c.op), ("vucomiss", "xmm0, xmm1", Op::Simd));
+        let d = at(&[0xc5, 0xf9, 0x2e, 0xc1], 0);
+        assert_eq!((d.mnemonic.as_str(), d.operands.as_str(), d.op), ("vucomisd", "xmm0, xmm1", Op::Simd));
+    }
+
+    #[test]
+    fn decodesLegacyScalarConversions() {
+        let a = at(&[0xf3, 0x0f, 0x2a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str(), a.op), ("cvtsi2ss", "xmm0, ecx", Op::Simd));
+        let a = at(&[0xf3, 0x48, 0x0f, 0x2a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvtsi2ss", "xmm0, rcx"));
+        let a = at(&[0xf2, 0x0f, 0x2a, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvtsi2sd", "xmm0, dword ptr [rcx]"));
+        let a = at(&[0xf2, 0x48, 0x0f, 0x2a, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvtsi2sd", "xmm0, qword ptr [rcx]"));
+
+        let a = at(&[0x0f, 0x2a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvtpi2ps", "xmm0, mm1"));
+        let a = at(&[0x66, 0x0f, 0x2a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvtpi2pd", "xmm0, mm1"));
+        let a = at(&[0x0f, 0x2a, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvtpi2ps", "xmm0, qword ptr [rcx]"));
+        let a = at(&[0x0f, 0x2c, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvttps2pi", "mm0, xmm1"));
+        let a = at(&[0x66, 0x0f, 0x2d, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvtpd2pi", "mm0, xmmword ptr [rcx]"));
+
+        let a = at(&[0xf3, 0x0f, 0x2c, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str(), a.op), ("cvttss2si", "eax, xmm1", Op::Intrinsic));
+        let a = at(&[0xf3, 0x48, 0x0f, 0x2c, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvttss2si", "rax, xmm1"));
+        let a = at(&[0xf2, 0x0f, 0x2d, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvtsd2si", "eax, qword ptr [rcx]"));
+
+        let a = at(&[0xf3, 0x0f, 0xe6, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvtdq2pd", "xmm0, qword ptr [rcx]"));
+        let a = at(&[0x66, 0x0f, 0xe6, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvttpd2dq", "xmm0, xmmword ptr [rcx]"));
+        let a = at(&[0xf2, 0x0f, 0xe6, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("cvtpd2dq", "xmm0, xmmword ptr [rcx]"));
+    }
+
+    #[test]
+    fn decodesLegacyFloatMovesAndBitwiseOps() {
+        let a = at(&[0xf3, 0x0f, 0x10, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str(), a.op), ("movss", "xmm0, xmm1", Op::Mov));
+        let a = at(&[0xf3, 0x0f, 0x10, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("movss", "xmm0, dword ptr [rcx]"));
+        let a = at(&[0xf3, 0x0f, 0x11, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("movss", "dword ptr [rcx], xmm0"));
+        let a = at(&[0xf2, 0x0f, 0x10, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("movsd", "xmm0, qword ptr [rcx]"));
+
+        let a = at(&[0x66, 0x0f, 0x6e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("movd", "xmm0, ecx"));
+        let a = at(&[0x66, 0x48, 0x0f, 0x6e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("movq", "xmm0, rcx"));
+        let a = at(&[0x66, 0x0f, 0x7e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("movd", "ecx, xmm0"));
+        let a = at(&[0x66, 0x48, 0x0f, 0x7e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("movq", "rcx, xmm0"));
+        let a = at(&[0xf3, 0x0f, 0x7e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("movq", "xmm0, xmm1"));
+        let a = at(&[0xf3, 0x0f, 0x7e, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("movq", "xmm0, qword ptr [rcx]"));
+
+        let a = at(&[0x0f, 0x50, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str(), a.op), ("movmskps", "eax, xmm1", Op::Intrinsic));
+        let a = at(&[0x66, 0x0f, 0x50, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("movmskpd", "eax, xmm1"));
+        assert!(decode(&[0x0f, 0x50, 0x01], 0, true).is_err(), "movmskps must reject a memory source");
+
+        let a = at(&[0x0f, 0x57, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str(), a.op), ("xorps", "xmm0, xmm1", Op::Simd));
+        let a = at(&[0x66, 0x0f, 0x57, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("xorpd", "xmm0, xmm1"));
+        let a = at(&[0x66, 0x0f, 0xef, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("pxor", "xmm0, xmm1"));
+        let a = at(&[0x0f, 0xef, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("pxor", "mm0, mm1"));
+    }
+
+    #[test]
+    fn decodesVexScalarOperations() {
+        let a = at(&[0xc5, 0xfa, 0x2a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str(), a.op), ("vcvtsi2ss", "xmm0, xmm0, ecx", Op::Simd));
+        let a = at(&[0xc5, 0xfb, 0x2a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtsi2sd", "xmm0, xmm0, ecx"));
+        let a = at(&[0xc5, 0xfa, 0x2a, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtsi2ss", "xmm0, xmm0, dword ptr [rcx]"));
+        let a = at(&[0xc4, 0xe1, 0xfa, 0x2a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtsi2ss", "xmm0, xmm0, rcx"));
+        let a = at(&[0xc4, 0xe1, 0xfb, 0x2a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtsi2sd", "xmm0, xmm0, rcx"));
+
+        let a = at(&[0xc5, 0xfa, 0x2c, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvttss2si", "eax, xmm1"));
+        let a = at(&[0xc5, 0xfb, 0x2d, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtsd2si", "eax, xmm1"));
+        let a = at(&[0xc5, 0xfa, 0x2c, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvttss2si", "eax, dword ptr [rcx]"));
+        let a = at(&[0xc5, 0xfb, 0x2d, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtsd2si", "eax, qword ptr [rcx]"));
+
+        let a = at(&[0xc5, 0xfa, 0x51, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vsqrtss", "xmm0, xmm0, xmm1"));
+        let a = at(&[0xc5, 0xfb, 0x51, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vsqrtsd", "xmm0, xmm0, xmm1"));
+        let a = at(&[0xc5, 0xfa, 0x5a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtss2sd", "xmm0, xmm0, xmm1"));
+        let a = at(&[0xc5, 0xfb, 0x5a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtsd2ss", "xmm0, xmm0, xmm1"));
+        let a = at(&[0xc5, 0xf8, 0x5a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtps2pd", "xmm0, xmm1"));
+        let a = at(&[0xc5, 0xf9, 0x5a, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtpd2ps", "xmm0, xmmword ptr [rcx]"));
+        let a = at(&[0xc5, 0xfc, 0x5a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtps2pd", "ymm0, xmm1"));
+        let a = at(&[0xc5, 0xfc, 0x5a, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtps2pd", "ymm0, xmmword ptr [rcx]"));
+        let a = at(&[0xc5, 0xfd, 0x5a, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtpd2ps", "xmm0, ymm1"));
+        let a = at(&[0xc5, 0xfd, 0x5a, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtpd2ps", "xmm0, ymmword ptr [rcx]"));
+
+        let a = at(&[0xc5, 0xfa, 0x10, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovss", "xmm0, xmm0, xmm1"));
+        let a = at(&[0xc5, 0xfa, 0x10, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str(), a.op), ("vmovss", "xmm0, dword ptr [rcx]", Op::Mov));
+        let a = at(&[0xc5, 0xfa, 0x11, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovss", "dword ptr [rcx], xmm0"));
+        let a = at(&[0xc5, 0xfb, 0x10, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovsd", "xmm0, qword ptr [rcx]"));
+        let a = at(&[0xc5, 0xfb, 0x11, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovsd", "qword ptr [rcx], xmm0"));
+
+        let a = at(&[0xc5, 0xf9, 0x6e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovd", "xmm0, ecx"));
+        let a = at(&[0xc4, 0xe1, 0xf9, 0x6e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovq", "xmm0, rcx"));
+        let a = at(&[0xc5, 0xf9, 0x7e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovd", "ecx, xmm0"));
+        let a = at(&[0xc4, 0xe1, 0xf9, 0x7e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovq", "rcx, xmm0"));
+        let a = at(&[0xc5, 0xfa, 0x7e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovq", "xmm0, xmm1"));
+        let a = at(&[0xc5, 0xf9, 0xd6, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovq", "qword ptr [rcx], xmm0"));
+
+        let a = at(&[0xc5, 0xf8, 0x50, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovmskps", "eax, xmm1"));
+        let a = at(&[0xc5, 0xf9, 0x50, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovmskpd", "eax, xmm1"));
+        let a = at(&[0xc5, 0xfc, 0x50, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vmovmskps", "eax, ymm1"));
+        assert!(decode(&[0xc5, 0xf8, 0x50, 0x01], 0, true).is_err(), "vmovmskps must reject a memory source");
+
+        let a = at(&[0xc5, 0xf8, 0x2e, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vucomiss", "xmm0, dword ptr [rcx]"));
+        let a = at(&[0xc5, 0xf9, 0x2e, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vucomisd", "xmm0, qword ptr [rcx]"));
+    }
+
+    #[test]
+    fn decodesVexPackedAndConversionForms() {
+        let a = at(&[0xc5, 0xf9, 0x70, 0xc1, 0x44], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str(), a.size), ("vpshufd", "xmm0, xmm1, 0x44", 5));
+        let a = at(&[0xc5, 0xfa, 0x70, 0xc1, 0x44], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vpshuflw", "xmm0, xmm1, 0x44"));
+        let a = at(&[0xc5, 0xfb, 0x70, 0xc1, 0x44], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vpshufhw", "xmm0, xmm1, 0x44"));
+
+        let a = at(&[0xc5, 0xfa, 0xc2, 0xc1, 0x02], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcmpss", "xmm0, xmm0, xmm1, 2"));
+        let a = at(&[0xc5, 0xf8, 0xc2, 0xc1, 0x02], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcmpps", "xmm0, xmm0, xmm1, 2"));
+
+        let a = at(&[0xc5, 0xf8, 0x57, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vxorps", "xmm0, xmm0, xmm1"));
+        let a = at(&[0xc5, 0xf9, 0x57, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vxorpd", "xmm0, xmm0, xmm1"));
+        let a = at(&[0xc5, 0xf9, 0xef, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vpxor", "xmm0, xmm0, xmm1"));
+        let a = at(&[0xc5, 0xfd, 0xef, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vpxor", "ymm0, ymm0, ymm1"));
+
+        let a = at(&[0xc5, 0xf9, 0xe6, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvttpd2dq", "xmm0, xmm1"));
+        let a = at(&[0xc5, 0xfa, 0xe6, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtdq2pd", "xmm0, qword ptr [rcx]"));
+        let a = at(&[0xc5, 0xfb, 0xe6, 0x01], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtpd2dq", "xmm0, xmmword ptr [rcx]"));
+        let a = at(&[0xc5, 0xfd, 0xe6, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvttpd2dq", "xmm0, ymm1"));
+        let a = at(&[0xc5, 0xfe, 0xe6, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str()), ("vcvtdq2pd", "ymm0, xmm1"));
+
+        for bytes in [
+            &[0xc5, 0xf8, 0x70, 0xc1, 0x44][..],
+            &[0xc5, 0xfa, 0x2e, 0xc1][..],
+            &[0xc5, 0xf8, 0x2a, 0xc1][..],
+            &[0xc5, 0xf8, 0x7e, 0xc1][..],
+        ] {
+            let a = at(bytes, 0);
+            assert!(a.mnemonic.starts_with("vex1 ") && a.op == Op::Other, "{} -> {} {:?}", a.mnemonic, a.operands, a.op);
+        }
+        let a = at(&[0xc5, 0xf8, 0x6e, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.op), ("vmovd", Op::Mov));
+        let a = at(&[0xc5, 0xfb, 0x29, 0xc1], 0);
+        assert_eq!((a.mnemonic.as_str(), a.op), ("vmovaps", Op::Mov));
     }
 }
 

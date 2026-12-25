@@ -124,19 +124,14 @@ npm install
 ## Build instructions
 
 ```bash
-# Run the desktop app in development
 npm run tauri dev
 
-# Build the frontend bundle
 npm run build
 
-# Build the release desktop application
 npm run tauri build
 
-# Build the Rust library
 cargo build --release -p lib
 
-# Run the Rust tests
 cargo test -q -p lib
 ```
 
@@ -252,7 +247,3 @@ xref uses several open-source projects:
 The README design takes inspiration from [awesome-readme](https://github.com/matiassingers/awesome-readme), [capsule-render](https://github.com/kyechan99/capsule-render) and [readme-typing-svg](https://github.com/DenverCoder1/readme-typing-svg).
 
 `RobloxPlayerBeta.dll` is proprietary software owned by Roblox Corporation. It is not included in this repository. All trademarks belong to their respective owners.
-
-<div align="center">
-  <sub>xref v0.1.0. Experimental, built with care and healthy skepticism.</sub>
-</div>

@@ -11,6 +11,7 @@ permissions:
 jobs:
   release:
     name: Build Windows release
+    if: ${{ !contains(github.ref_name, '-') }}
     runs-on: windows-latest
 
     steps:

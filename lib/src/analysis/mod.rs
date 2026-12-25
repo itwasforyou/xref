@@ -10,7 +10,7 @@ pub mod strings;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
-use crate::arch::{Flow, Insn, Op, Operand, canonReg, decode};
+use crate::arch::{Cond, Flow, Insn, Op, Operand, canonReg, decode};
 use crate::bin::Parsed;
 use crate::util::types::*;
 
@@ -41,12 +41,14 @@ pub struct Ann {
 pub struct Frame {
     pub stackSize: u64,
     pub savedRegs: Vec<String>,
+    pub savedSlots: Vec<i64>,
     pub paramRegs: Vec<String>,
     pub paramRegsUsed: Vec<String>,
     pub params: u32,
     pub paramNames: Vec<String>,
     pub locals: Vec<String>,
     pub offsets: Vec<i64>,
+    pub localReads: Vec<(i64, u8)>,
     pub usesFramePtr: bool,
     pub frameReg: String,
     pub returnsValue: bool,
@@ -73,10 +75,6 @@ impl Frame {
     }
 
     pub fn isArgCoord(&self, coord: i64) -> bool {
-        // Stack arguments occupy the slots directly above the entry stack
-        // pointer. Keep the window inside the 32-parameter signature cap so an
-        // in-window coordinate always maps to a declared parameter name; larger
-        // positive coordinates are computed/junk displacements, not arguments.
         let ptr = if self.ptrSize == 0 { 8 } else { self.ptrSize as i64 };
         let slots = (32 - self.paramRegs.len() as i64).max(1);
         coord >= self.argBase && coord < self.argBase + slots * ptr
@@ -96,6 +94,16 @@ impl Frame {
         } else {
             format!("arg_{:x}", coord)
         }
+    }
+
+    pub fn overlapsLocalRead(&self, coord: i64, size: i64) -> bool {
+        let ptr = if self.ptrSize == 0 { 8 } else { self.ptrSize as i64 };
+        let hi = coord.saturating_add(size.max(1));
+
+        self.localReads.iter().any(|&(c, sz)| {
+            let w = if sz == 0 { ptr } else { sz as i64 };
+            c < hi && coord < c.saturating_add(w)
+        })
     }
 }
 
@@ -431,9 +439,6 @@ impl<'a> Discover<'a> {
         v
     }
 
-    // True when `t` falls inside an already decoded instruction. Late branch
-    // targets into the middle of an instruction are junk in obfuscated code;
-    // prefer the aligned instruction stream.
     fn overlapsInsn(insns: &BTreeMap<u64, Insn>, t: u64) -> bool {
         match insns.range(..t).next_back() {
             Some((_, prev)) => t < prev.next(),
@@ -478,9 +483,6 @@ impl<'a> Discover<'a> {
                 let Ok(insn) = self.decodeAt(addr, thumb) else { break; };
                 let next = insn.next();
 
-                // An instruction that spans a known branch target overlaps an
-                // aligned instruction stream (junk prefix/skipped byte pattern
-                // common in obfuscated code). The branch target wins.
                 if (addr + 1..next).any(|x| leaders.contains(&x) || self.seedSet.contains(&x)) {
                     break;
                 }
@@ -562,7 +564,7 @@ impl<'a> Discover<'a> {
                         }
                     }
                     Flow::Indirect => {
-                        let prior: Vec<&Insn> = insns.range(..addr).rev().take(10).map(|(_, i)| i).collect::<Vec<_>>().into_iter().rev().collect();
+                        let prior: Vec<&Insn> = insns.range(..addr).rev().take(JUMP_TABLE_LOOKBACK).map(|(_, i)| i).collect::<Vec<_>>().into_iter().rev().collect();
 
                         if let Some(cases) = detectJumpTable(&prior, insns.get(&addr).unwrap(), self.parsed, self.data, &|t| {
                             if insns.contains_key(&t) { return true; }
@@ -769,6 +771,175 @@ fn readTableU32(data: &[u8], parsed: &Parsed, addr: u64) -> Option<u32> {
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+const JUMP_TABLE_LOOKBACK: usize = 32;
+const MAX_JUMP_TABLE_CASES: usize = 16384;
+const MAX_FALLBACK_TABLE_CASES: usize = 4096;
+
+fn immediateOperand(insn: &Insn) -> Option<i64> {
+    insn.ops.iter().find_map(|op| if let Operand::Imm(v) = op { Some(*v) } else { None })
+}
+
+fn guardTableLen(prior: &[&Insn], jmpAddr: u64, parsed: &Parsed) -> Option<usize> {
+    let brIdx = prior.iter().rposition(|i| i.flow == Flow::Cond)?;
+
+    if prior[brIdx + 1..].iter().any(|i| i.isTerminator()) {
+        return None;
+    }
+
+    let br = prior[brIdx];
+    let cond = br.cond?;
+    let target = br.target.unwrap_or(0);
+    let takenIsDispatch = br.target.is_some() && target > br.next() && target <= jmpAddr;
+    let inclusive = match (cond, takenIsDispatch) {
+        (Cond::A, false) | (Cond::Gt, false) | (Cond::Be, true) | (Cond::Le, true) => true,
+        (Cond::Ae, false) | (Cond::Ge, false) | (Cond::B, true) | (Cond::Lt, true) => false,
+        _ => return None,
+    };
+    let mut i = brIdx;
+
+    while i > 0 {
+        i -= 1;
+        let p = prior[i];
+
+        if p.isTerminator() {
+            break;
+        }
+
+        let bound = match p.op {
+            Op::Cmp => {
+                let imm = immediateOperand(p)?;
+                if inclusive { imm.checked_add(1)? } else { imm }
+            }
+            Op::Sub => {
+                let Some(Operand::Reg(dst)) = p.ops.first() else { return None; };
+                let dc = canonReg(dst, &parsed.arch, parsed.bits);
+                if matches!(dc.as_str(), "rsp" | "rbp" | "esp" | "ebp") { return None; }
+                let Some(Operand::Imm(imm)) = p.ops.get(1) else { return None; };
+                if inclusive { imm.checked_add(1)? } else { *imm }
+            }
+            Op::Add | Op::And | Op::Or | Op::Xor | Op::Test | Op::Inc | Op::Dec | Op::Neg | Op::Not
+            | Op::Shl | Op::Shr | Op::Sar | Op::Rol | Op::Ror | Op::Mul | Op::Imul | Op::Div | Op::Adc | Op::Sbb => return None,
+            _ => continue,
+        };
+
+        if bound < 2 || bound > MAX_JUMP_TABLE_CASES as i64 {
+            return None;
+        }
+
+        return Some(bound as usize);
+    }
+
+    None
+}
+
+struct CaseCoverage {
+    insns: BTreeMap<u64, u64>,
+    targets: HashSet<u64>,
+}
+
+impl CaseCoverage {
+    fn new() -> CaseCoverage {
+        CaseCoverage { insns: BTreeMap::new(), targets: HashSet::new() }
+    }
+
+    fn accepts(&mut self, parsed: &Parsed, data: &[u8], target: u64) -> bool {
+        if self.targets.contains(&target) {
+            return true;
+        }
+        if self.insns.contains_key(&target) {
+            self.targets.insert(target);
+            return true;
+        }
+        if let Some((_, &next)) = self.insns.range(..target).next_back() {
+            if target < next {
+                return false;
+            }
+        }
+        let mut addr = target;
+        let mut added: Vec<(u64, u64)> = Vec::new();
+
+        for step in 0..24 {
+            if step > 0 {
+                if self.insns.contains_key(&addr) || added.iter().any(|&(s, _)| s == addr) {
+                    break;
+                }
+            }
+            if let Some((_, &next)) = self.insns.range(..addr).next_back() {
+                if addr < next {
+                    return false;
+                }
+            }
+            if added.iter().any(|&(s, e)| addr > s && addr < e) {
+                return false;
+            }
+            let Some(bytes) = parsed.read(data, addr, 15) else {
+                if step == 0 { return false; }
+                break;
+            };
+            let Ok(insn) = decode("x86-64", 64, false, &bytes, addr) else {
+                if step == 0 { return false; }
+                break;
+            };
+            let next = insn.next();
+            if next <= addr {
+                if step == 0 { return false; }
+                break;
+            }
+            if self.insns.range(addr..next).next().is_some() {
+                return false;
+            }
+            if added.iter().any(|&(s, e)| s != addr && addr < e && s < next) {
+                return false;
+            }
+            added.push((addr, next));
+            if matches!(insn.flow, Flow::Ret | Flow::Halt | Flow::Jump | Flow::Cond | Flow::Indirect) {
+                break;
+            }
+            addr = next;
+        }
+
+        for (s, e) in added {
+            self.insns.insert(s, e);
+        }
+        self.targets.insert(target);
+        true
+    }
+}
+
+fn readJumpTable(parsed: &Parsed, data: &[u8], table: u64, limit: usize, valid: &dyn Fn(u64) -> bool, requireAll: bool) -> Option<Vec<(u64, u64)>> {
+    if requireAll {
+        if let Some(section) = parsed.sectionAt(table) {
+            let end = section.address.saturating_add(section.size);
+            let need = (limit as u64).saturating_mul(4);
+            if table.saturating_add(need) > end {
+                return None;
+            }
+        }
+    }
+    let mut cases: Vec<(u64, u64)> = Vec::new();
+    let mut coverage = CaseCoverage::new();
+
+    for idx in 0..limit as u64 {
+        let Some(raw) = readTableU32(data, parsed, table.wrapping_add(idx * 4)) else { break; };
+        let off = raw as i32 as i64;
+        let target = table.wrapping_add(off as u64);
+
+        if !valid(target) || !coverage.accepts(parsed, data, target) {
+            if requireAll { return None; }
+            break;
+        }
+        cases.push((idx, target));
+    }
+
+    if requireAll && cases.len() != limit {
+        return None;
+    }
+    if cases.len() < 2 {
+        return None;
+    }
+    Some(cases)
+}
+
 fn detectJumpTable(prior: &[&Insn], insn: &Insn, parsed: &Parsed, data: &[u8], valid: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, u64)>> {
     if parsed.arch != "x86-64" || insn.flow != Flow::Indirect { return None; }
     let Operand::Reg(jr) = insn.ops.first()? else { return None; };
@@ -781,73 +952,72 @@ fn detectJumpTable(prior: &[&Insn], insn: &Insn, parsed: &Parsed, data: &[u8], v
         if a.op != Op::Add { continue; }
         let Some(Operand::Reg(dst)) = a.ops.first() else { continue; };
         if canonReg(dst, &parsed.arch, parsed.bits) != jreg { continue; }
-        let Some(Operand::Reg(src)) = a.ops.get(1) else { continue; };
-        let src = canonReg(src, &parsed.arch, parsed.bits);
+        let mut loaded: Vec<String> = vec![jreg.clone()];
+        if let Some(Operand::Reg(src)) = a.ops.get(1) {
+            let c = canonReg(src, &parsed.arch, parsed.bits);
+            if !loaded.contains(&c) {
+                loaded.push(c);
+            }
+        }
 
-        for bi in (0..ai).rev() {
-            let b = prior[bi];
-            if b.isTerminator() { break; }
-            if !matches!(b.op, Op::Movsx | Op::Movzx) { continue; }
-            let Some(Operand::Reg(bd)) = b.ops.first() else { continue; };
-            if canonReg(bd, &parsed.arch, parsed.bits) != src { continue; }
-            let Some(Operand::Mem(m)) = b.ops.get(1) else { continue; };
-            if m.size != 4 || m.scale != 4 { continue; }
-            let Some(base) = &m.base else { continue; };
-            let base = canonReg(base, &parsed.arch, parsed.bits);
+        'candidates: for lreg in loaded {
+            for bi in (0..ai).rev() {
+                let b = prior[bi];
+                if b.isTerminator() || b.flow == Flow::Call { break; }
+                if !matches!(b.op, Op::Movsx | Op::Movzx) { continue; }
+                let Some(Operand::Reg(bd)) = b.ops.first() else { continue; };
+                if canonReg(bd, &parsed.arch, parsed.bits) != lreg { continue; }
+                let Some(Operand::Mem(m)) = b.ops.get(1) else { continue; };
+                if m.size != 4 || m.scale != 4 { continue; }
+                let Some(base) = &m.base else { continue; };
+                let base = canonReg(base, &parsed.arch, parsed.bits);
 
-            for ci in (0..bi).rev() {
-                let c = prior[ci];
-                if c.isTerminator() { break; }
-                if c.op != Op::Lea { continue; }
-                let Some(Operand::Reg(ld)) = c.ops.first() else { continue; };
-                if canonReg(ld, &parsed.arch, parsed.bits) == base {
-                    if let Some(t) = c.memAddr {
-                        table = Some(t);
-                        break;
+                for ci in (0..bi).rev() {
+                    let c = prior[ci];
+                    if c.isTerminator() || c.flow == Flow::Call { break; }
+                    if !matches!(c.op, Op::Lea | Op::Mov) { continue; }
+                    let Some(Operand::Reg(ld)) = c.ops.first() else { continue; };
+                    if canonReg(ld, &parsed.arch, parsed.bits) != base { continue; }
+                    let baseValue = if c.op == Op::Lea {
+                        c.memAddr
+                    } else {
+                        match c.ops.get(1) {
+                            Some(Operand::Imm(v)) => Some(*v as u64),
+                            _ => None,
+                        }
+                    };
+                    if let Some(t) = baseValue {
+                        table = Some(t.wrapping_add(m.disp as u64));
+                        break 'candidates;
                     }
                 }
             }
-            if table.is_some() { break; }
         }
         if table.is_some() { break; }
     }
     let table = table?;
-    let mut cases: Vec<(u64, u64)> = Vec::new();
 
-    for idx in 0..256u64 {
-        let Some(raw) = readTableU32(data, parsed, table.wrapping_add(idx * 4)) else { break; };
-        let off = raw as i32 as i64;
-        let target = table.wrapping_add(off as u64);
-        if !valid(target) { break; }
-        cases.push((idx, target));
+    if let Some(len) = guardTableLen(prior, insn.address, parsed) {
+        if let Some(cases) = readJumpTable(parsed, data, table, len, valid, true) {
+            return Some(cases);
+        }
+        return readJumpTable(parsed, data, table, len, valid, false);
     }
-    if cases.len() < 2 { return None; }
-    let sectionEnd = parsed.sectionAt(table).map(|s| s.address.saturating_add(s.size));
-    let maxExtra = if cases.len() == 256 { 1 } else { 64 };
-    for extra in 0..maxExtra {
-        let idx = cases.len() as u64 + extra;
-        let addr = table.wrapping_add(idx * 4);
-        if let Some(end) = sectionEnd { if addr.saturating_add(4) > end { break; } }
-        let Some(raw) = readTableU32(data, parsed, addr) else { break; };
-        let off = raw as i32 as i64;
-        let target = table.wrapping_add(off as u64);
-        if valid(target) { return None; }
-    }
-    Some(cases)
+    readJumpTable(parsed, data, table, MAX_FALLBACK_TABLE_CASES, valid, false)
 }
 
 fn recoverJumpTables(funcs: &[Function], parsed: &Parsed, data: &[u8]) -> HashMap<u64, Vec<(u64, u64)>> {
     let mut out: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
     if parsed.arch != "x86-64" { return out; }
     for f in funcs {
+        let decoded: HashSet<u64> = f.insns.iter().map(|i| i.address).collect();
+
         for (i, insn) in f.insns.iter().enumerate() {
             if insn.flow != Flow::Indirect { continue; }
-            let prior: Vec<&Insn> = f.insns[i.saturating_sub(10)..i].iter().collect();
-            // Same validity rule discovery used, so tables discovered while
-            // decoding are not dropped when a single target failed to decode.
+            let prior: Vec<&Insn> = f.insns[i.saturating_sub(JUMP_TABLE_LOOKBACK)..i].iter().collect();
             let start = f.start;
             let end = f.end;
-            if let Some(cases) = detectJumpTable(&prior, insn, parsed, data, &|t| t >= start && t < end && isExec(parsed, t)) {
+            if let Some(cases) = detectJumpTable(&prior, insn, parsed, data, &|t| t >= start && t < end && decoded.contains(&t)) {
                 out.insert(insn.address, cases);
             }
         }
@@ -1078,7 +1248,6 @@ impl Analysis {
             }
         }
 
-        // resolve import thunks (jmp through an import slot) and tail-jump thunks
         let mut importThunks: HashMap<u64, String> = HashMap::new();
         let mut pendingTargets: Vec<(usize, u64)> = Vec::new();
 
@@ -1147,7 +1316,6 @@ impl Analysis {
             }
         }
 
-        // no-return knowledge
         let mut noReturn: HashSet<u64> = HashSet::new();
 
         for imp in &parsed.imports {
@@ -1175,14 +1343,12 @@ impl Analysis {
                 hitTarget || hitSlot
             });
 
-            // a function that calls a no-return target and has no ret of its own is treated as no-return
             if callsExit && !funcs[i].insns.iter().any(|insn| insn.flow == Flow::Ret) {
                 noReturn.insert(funcs[i].start);
                 funcs[i].noReturn = true;
             }
         }
 
-        // library function identification by instruction patterns
         if matches!(parsed.arch.as_str(), "x86" | "x86-64") {
             sig::identify(&mut funcs);
         }
@@ -2120,10 +2286,12 @@ impl Analysis {
 
 #[cfg(test)]
 mod tests {
-    use super::Analysis;
+    use super::{detectJumpTable, recoverJumpTables, Analysis, Frame, Function};
+    use crate::arch::{Cond, Flow, Insn, MemRef, Op, Operand};
+    use crate::bin::Parsed;
     use crate::session::Session;
-    use crate::util::types::{PseudoResult, PseudoStmt, Xref};
-    use std::collections::HashSet;
+    use crate::util::types::{PseudoResult, PseudoStmt, Section, Xref};
+    use std::collections::{HashMap, HashSet};
 
     fn collectPseudo<'a>(stmts: &'a [PseudoStmt], out: &mut Vec<&'a PseudoStmt>) {
         for s in stmts {
@@ -2436,14 +2604,12 @@ mod tests {
     #[test]
     fn emulatesCallsAndUnknownCallTargets() {
         use crate::util::types::EmuRun;
-        // call +1; ret; mov eax, 5; ret
         let s = rawSession(&[0xe8, 0x01, 0, 0, 0, 0xc3, 0xb8, 0x05, 0, 0, 0, 0xc3]);
         let r = s.emulate(&EmuRun { start: 0, args: vec![], maxSteps: 1000 });
         assert_eq!(r.stopped, "returned", "stopped={} value={} calls={:?}", r.stopped, r.value, r.calls);
         assert_eq!(r.value, 5, "stopped={} value={}", r.stopped, r.value);
         assert_eq!(r.calls.len(), 1);
 
-        // mov eax, 0x41414141; call rax; inc eax; ret -> unknown indirect call returns 0
         let s2 = rawSession(&[0xb8, 0x41, 0x41, 0x41, 0x41, 0xff, 0xd0, 0xff, 0xc0, 0xc3]);
         let r2 = s2.emulate(&EmuRun { start: 0, args: vec![], maxSteps: 1000 });
         assert_eq!(r2.stopped, "returned", "stopped={} value={}", r2.stopped, r2.value);
@@ -2939,5 +3105,227 @@ mod tests {
         assert_eq!(p.params[0].name, "this");
         assert_eq!(p.params[0].typeName, "Foo *");
         assert!(!p.params[0].references.is_empty());
+    }
+
+    fn jumpInsn(address: u64, flow: Flow, op: Op, ops: Vec<Operand>, cond: Option<Cond>, target: Option<u64>, memAddr: Option<u64>) -> Insn {
+        Insn {
+            address, size: 1, bytes: vec![], mnemonic: String::new(), operands: String::new(),
+            op, ops, cond, flow, target, memAddr,
+        }
+    }
+
+    fn tableParsed() -> (Parsed, Vec<u8>) {
+        let mut parsed = Parsed::default();
+        parsed.arch = "x86-64".into();
+        parsed.bits = 64;
+        parsed.sections.push(Section {
+            name: ".text".into(), kind: "code".into(), address: 0, size: 0x10000, offset: 0, rawSize: 0x10000,
+            readable: true, writable: false, executable: true, entropy: 0.0,
+        });
+        (parsed, vec![0u8; 0x10000])
+    }
+
+    fn putTableEntry(data: &mut [u8], table: u64, idx: usize, target: u64) {
+        let off = (target as i64 - table as i64) as i32;
+        let pos = table as usize + idx * 4;
+        data[pos..pos + 4].copy_from_slice(&off.to_le_bytes());
+    }
+
+    fn tableDispatchPrior(table: u64, guard: Insn, o2Form: bool) -> Vec<Insn> {
+        let mut prior = vec![
+            guard,
+            jumpInsn(0x10, Flow::Cond, Op::Jcc, vec![], Some(Cond::A), Some(0x500), None),
+        ];
+        let mem = MemRef {
+            base: Some(if o2Form { "rcx" } else { "rax" }.into()),
+            index: Some(if o2Form { "rax" } else { "rcx" }.into()),
+            scale: 4, disp: 0, size: 4, seg: None, abs: None,
+        };
+        if o2Form {
+            prior.push(jumpInsn(0x11, Flow::Next, Op::Mov, vec![Operand::Reg("eax".into()), Operand::Reg("ecx".into())], None, None, None));
+        }
+        prior.push(jumpInsn(0x12, Flow::Next, Op::Lea, vec![Operand::Reg(if o2Form { "rcx" } else { "rax" }.into())], None, None, Some(table)));
+        prior.push(jumpInsn(0x13, Flow::Next, Op::Movsx, vec![Operand::Reg(if o2Form { "rax" } else { "rcx" }.into()), Operand::Mem(mem)], None, None, None));
+        prior.push(jumpInsn(0x14, Flow::Next, Op::Add, vec![Operand::Reg("rax".into()), Operand::Reg("rcx".into())], None, None, None));
+        prior
+    }
+
+    #[test]
+    fn jumpTableGuardLimitsDenseTables() {
+        let (parsed, mut data) = tableParsed();
+        for addr in 0x100u64..0x1a0 {
+            data[addr as usize] = 0xc3;
+        }
+        for &(count, imm, table) in &[(40usize, 0x27u64, 0x8000u64), (36, 0x23, 0x8400)] {
+            let mut tableData = data.clone();
+            for idx in 0..count + 2 {
+                putTableEntry(&mut tableData, table, idx, 0x100 + idx as u64);
+            }
+            let prior = tableDispatchPrior(table, jumpInsn(0x0f, Flow::Next, Op::Sub, vec![Operand::Reg("rax".into()), Operand::Imm(imm as i64)], None, None, None), false);
+            let refs: Vec<&Insn> = prior.iter().collect();
+            let jmp = jumpInsn(0x15, Flow::Indirect, Op::Jmp, vec![Operand::Reg("rax".into())], None, None, None);
+            let cases = detectJumpTable(&refs, &jmp, &parsed, &tableData, &|t| (0x100..0x200).contains(&t)).expect("dense table");
+            assert_eq!(cases.len(), count);
+            assert_eq!(cases[count - 1], (count as u64 - 1, 0x100 + count as u64 - 1));
+        }
+    }
+
+    #[test]
+    fn jumpTableGuardLimitsSparseO2TableAndSwapForm() {
+        let (parsed, mut data) = tableParsed();
+        for addr in 0x100u64..0x1a0 {
+            data[addr as usize] = 0xc3;
+        }
+        let table = 0x9000u64;
+        let count = 341usize;
+        for idx in 0..count + 1 {
+            let target = if idx >= count { 0x190 } else if idx % 10 == 0 { 0x100 + (idx / 10) as u64 } else { 0x180 };
+            putTableEntry(&mut data, table, idx, target);
+        }
+        let prior = tableDispatchPrior(table, jumpInsn(0x0f, Flow::Next, Op::Cmp, vec![Operand::Reg("ecx".into()), Operand::Imm(0x154)], None, None, None), true);
+        let refs: Vec<&Insn> = prior.iter().collect();
+        let jmp = jumpInsn(0x15, Flow::Indirect, Op::Jmp, vec![Operand::Reg("rax".into())], None, None, None);
+        let cases = detectJumpTable(&refs, &jmp, &parsed, &data, &|t| (0x100..0x200).contains(&t)).expect("sparse table");
+        assert_eq!(cases.len(), count);
+        assert_eq!(cases[0], (0, 0x100));
+        assert_eq!(cases[1], (1, 0x180));
+        assert_eq!(cases[340], (340, 0x122));
+        assert_eq!(cases.iter().filter(|(_, t)| *t == 0x180).count(), 306);
+    }
+
+    #[test]
+    fn jumpTableUsesBaseDisplacementAndImmediateBase() {
+        let (parsed, mut data) = tableParsed();
+        for addr in 0x100u64..0x1a0 {
+            data[addr as usize] = 0xc3;
+        }
+        let table = 0x9040u64;
+        let count = 4usize;
+        for idx in 0..count {
+            putTableEntry(&mut data, table, idx, 0x100 + idx as u64);
+        }
+        let mem = MemRef {
+            base: Some("rax".into()), index: Some("rcx".into()), scale: 4, disp: 0x40, size: 4, seg: None, abs: None,
+        };
+        let mut prior = vec![
+            jumpInsn(0x0f, Flow::Next, Op::Cmp, vec![Operand::Reg("ecx".into()), Operand::Imm(count as i64 - 1)], None, None, None),
+            jumpInsn(0x10, Flow::Cond, Op::Jcc, vec![], Some(Cond::A), Some(0x500), None),
+            jumpInsn(0x12, Flow::Next, Op::Mov, vec![Operand::Reg("rax".into()), Operand::Imm((table - 0x40) as i64)], None, None, None),
+            jumpInsn(0x13, Flow::Next, Op::Movsx, vec![Operand::Reg("rcx".into()), Operand::Mem(mem)], None, None, None),
+            jumpInsn(0x14, Flow::Next, Op::Add, vec![Operand::Reg("rax".into()), Operand::Reg("rcx".into())], None, None, None),
+        ];
+        let refs: Vec<&Insn> = prior.iter().collect();
+        let jmp = jumpInsn(0x15, Flow::Indirect, Op::Jmp, vec![Operand::Reg("rax".into())], None, None, None);
+        let cases = detectJumpTable(&refs, &jmp, &parsed, &data, &|t| (0x100..0x200).contains(&t)).expect("disp table");
+        assert_eq!(cases, vec![(0, 0x100), (1, 0x101), (2, 0x102), (3, 0x103)]);
+
+        let mem0 = MemRef {
+            base: Some("rax".into()), index: Some("rcx".into()), scale: 4, disp: 0, size: 4, seg: None, abs: None,
+        };
+        prior[2] = jumpInsn(0x12, Flow::Next, Op::Mov, vec![Operand::Reg("rax".into()), Operand::Imm(table as i64)], None, None, None);
+        prior[3] = jumpInsn(0x13, Flow::Next, Op::Movsx, vec![Operand::Reg("rcx".into()), Operand::Mem(mem0)], None, None, None);
+        let refs: Vec<&Insn> = prior.iter().collect();
+        let cases = detectJumpTable(&refs, &jmp, &parsed, &data, &|t| (0x100..0x200).contains(&t)).expect("mov base table");
+        assert_eq!(cases.len(), count);
+        assert_eq!(cases[0], (0, 0x100));
+    }
+
+    #[test]
+    fn jumpTableGuardBoundsEntriesEvenWhenMoreAreValid() {
+        let (parsed, mut data) = tableParsed();
+        for addr in 0x100u64..0x1a0 {
+            data[addr as usize] = 0xc3;
+        }
+        let table = 0x8000u64;
+        for idx in 0..5u64 {
+            putTableEntry(&mut data, table, idx as usize, 0x100 + idx);
+        }
+        let prior = vec![
+            jumpInsn(0x0f, Flow::Next, Op::Cmp, vec![Operand::Reg("ecx".into()), Operand::Imm(2)], None, None, None),
+            jumpInsn(0x10, Flow::Cond, Op::Jcc, vec![], Some(Cond::A), Some(0x500), None),
+            jumpInsn(0x12, Flow::Next, Op::Lea, vec![Operand::Reg("rax".into())], None, None, Some(table)),
+            jumpInsn(0x13, Flow::Next, Op::Movsx, vec![Operand::Reg("rcx".into()), Operand::Mem(MemRef { base: Some("rax".into()), index: Some("rcx".into()), scale: 4, disp: 0, size: 4, seg: None, abs: None })], None, None, None),
+            jumpInsn(0x14, Flow::Next, Op::Add, vec![Operand::Reg("rax".into()), Operand::Reg("rcx".into())], None, None, None),
+        ];
+        let refs: Vec<&Insn> = prior.iter().collect();
+        let jmp = jumpInsn(0x15, Flow::Indirect, Op::Jmp, vec![Operand::Reg("rax".into())], None, None, None);
+        let cases = detectJumpTable(&refs, &jmp, &parsed, &data, &|t| (0x100..0x200).contains(&t)).expect("guarded table");
+        assert_eq!(cases, vec![(0, 0x100), (1, 0x101), (2, 0x102)]);
+    }
+
+    #[test]
+    fn recoveredJumpTablesRequireDecodedCaseTargets() {
+        let (parsed, mut data) = tableParsed();
+        for addr in 0x100u64..0x1a0 {
+            data[addr as usize] = 0xc3;
+        }
+        let table = 0x8000u64;
+        putTableEntry(&mut data, table, 0, 0x100);
+        putTableEntry(&mut data, table, 1, 0x101);
+
+        let dispatch = vec![
+            jumpInsn(0x0f, Flow::Next, Op::Cmp, vec![Operand::Reg("ecx".into()), Operand::Imm(1)], None, None, None),
+            jumpInsn(0x10, Flow::Cond, Op::Jcc, vec![], Some(Cond::A), Some(0x500), None),
+            jumpInsn(0x12, Flow::Next, Op::Lea, vec![Operand::Reg("rax".into())], None, None, Some(table)),
+            jumpInsn(0x13, Flow::Next, Op::Movsx, vec![Operand::Reg("rcx".into()), Operand::Mem(MemRef { base: Some("rax".into()), index: Some("rcx".into()), scale: 4, disp: 0, size: 4, seg: None, abs: None })], None, None, None),
+            jumpInsn(0x14, Flow::Next, Op::Add, vec![Operand::Reg("rax".into()), Operand::Reg("rcx".into())], None, None, None),
+            jumpInsn(0x15, Flow::Indirect, Op::Jmp, vec![Operand::Reg("rax".into())], None, None, None),
+        ];
+        let make = |caseTargets: &[u64]| {
+            let mut insns = dispatch.clone();
+            for &t in caseTargets {
+                insns.push(jumpInsn(t, Flow::Ret, Op::Ret, vec![], None, None, None));
+            }
+            Function {
+                start: 0x0f, end: 0x200, name: "f".into(), demangled: None, source: "test".into(),
+                isEntry: false, isExport: false, isThunk: false, thunkTarget: None, thunkName: None,
+                section: ".text".into(), insns, blocks: Vec::new(), edges: Vec::new(), tails: Vec::new(),
+                calls: Vec::new(), callers: Vec::new(), annots: HashMap::new(), frame: Frame::default(),
+                noReturn: false, library: false, complexity: 0,
+            }
+        };
+
+        let good = make(&[0x100, 0x101]);
+        let tables = recoverJumpTables(&[good], &parsed, &data);
+        let cases = tables.get(&0x15).expect("table with decoded targets");
+        assert_eq!(cases, &vec![(0, 0x100), (1, 0x101)]);
+
+        let missing = make(&[0x100]);
+        let tables = recoverJumpTables(&[missing], &parsed, &data);
+        assert!(tables.get(&0x15).is_none());
+    }
+
+    #[test]
+    fn jumpTableFallbackRejectsMidInstructionAndKeepsSharedTargets() {
+        let (parsed, mut data) = tableParsed();
+        let table = 0x8000u64;
+        data[0x100..0x105].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]);
+        data[0x105] = 0xc3;
+        for (idx, target) in [0x100u64, 0x100, 0x105, 0x101].iter().enumerate() {
+            putTableEntry(&mut data, table, idx, *target);
+        }
+        let prior = vec![
+            jumpInsn(0x12, Flow::Next, Op::Lea, vec![Operand::Reg("rax".into())], None, None, Some(table)),
+            jumpInsn(0x13, Flow::Next, Op::Movsx, vec![Operand::Reg("rcx".into()), Operand::Mem(MemRef { base: Some("rax".into()), index: Some("rcx".into()), scale: 4, disp: 0, size: 4, seg: None, abs: None })], None, None, None),
+            jumpInsn(0x14, Flow::Next, Op::Add, vec![Operand::Reg("rax".into()), Operand::Reg("rcx".into())], None, None, None),
+        ];
+        let refs: Vec<&Insn> = prior.iter().collect();
+        let jmp = jumpInsn(0x15, Flow::Indirect, Op::Jmp, vec![Operand::Reg("rax".into())], None, None, None);
+        let cases = detectJumpTable(&refs, &jmp, &parsed, &data, &|t| (0x100..0x200).contains(&t)).expect("fallback table");
+        assert_eq!(cases, vec![(0, 0x100), (1, 0x100), (2, 0x105)]);
+    }
+
+    #[test]
+    fn machoObjectJumpTableReconstructionUsesGuard() {
+        let bytes = include_bytes!("../../tests/fixtures/real_x64_macho.o");
+        let s = Session::fromBytes("real_x64_macho.o", "real_x64_macho.o", bytes.to_vec()).unwrap();
+        let f = s.functions().into_iter().find(|f| f.name == "_fallthrough_switch").expect("macho switch function");
+        let p = s.decompile(f.address).expect("decompile");
+        checkStructuredInvariants(&p);
+        assert!(p.unsupported.is_empty(), "{:?}", p.unsupported);
+        assert!(p.code.contains("switch ("), "{}", p.code);
+        for i in 0..4 {
+            assert!(p.code.contains(&format!("case {}:", i)), "{}", p.code);
+        }
     }
 }

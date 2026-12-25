@@ -8,8 +8,8 @@ impl<'a> Decomp<'a> {
                     out.insert(n.clone());
                 }
             }
-            Expr::Deref(a, _) | Expr::Not(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) => self.collectTempsExpr(a, out),
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) => {
+            Expr::Deref(a, _) | Expr::FpMem(a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) | Expr::Trunc(_, a) | Expr::FpUn(_, _, a) | Expr::FpConv(_, a) | Expr::FpFromInt { inner: a, .. } | Expr::FpToInt { inner: a, .. } => self.collectTempsExpr(a, out),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(_, a, b) | Expr::Mod(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) | Expr::FpBin(_, _, a, b) => {
                 self.collectTempsExpr(a, out);
                 self.collectTempsExpr(b, out);
             }
@@ -19,6 +19,12 @@ impl<'a> Decomp<'a> {
                 self.collectTempsExpr(c, out);
             }
             Expr::Call(_, args) => {
+                for a in args {
+                    self.collectTempsExpr(a, out);
+                }
+            }
+            Expr::CallIndirect(target, args) => {
+                self.collectTempsExpr(target, out);
                 for a in args {
                     self.collectTempsExpr(a, out);
                 }
@@ -41,6 +47,12 @@ impl<'a> Decomp<'a> {
                     self.collectTempsExpr(a, out);
                 }
             }
+            Stmt::CallIndirect(target, args) => {
+                self.collectTempsExpr(target, out);
+                for a in args {
+                    self.collectTempsExpr(a, out);
+                }
+            }
             Stmt::Return(Some(e)) => self.collectTempsExpr(e, out),
             Stmt::If(c, inner) => {
                 self.collectTempsExpr(c, out);
@@ -59,8 +71,8 @@ impl<'a> Decomp<'a> {
                     out.insert(*c);
                 }
             }
-            Expr::Deref(a, _) | Expr::Not(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) => self.collectLocalsExpr(a, out),
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) => {
+            Expr::Deref(a, _) | Expr::FpMem(a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) | Expr::Trunc(_, a) | Expr::FpUn(_, _, a) | Expr::FpConv(_, a) | Expr::FpFromInt { inner: a, .. } | Expr::FpToInt { inner: a, .. } => self.collectLocalsExpr(a, out),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(_, a, b) | Expr::Mod(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) | Expr::FpBin(_, _, a, b) => {
                 self.collectLocalsExpr(a, out);
                 self.collectLocalsExpr(b, out);
             }
@@ -70,6 +82,12 @@ impl<'a> Decomp<'a> {
                 self.collectLocalsExpr(c, out);
             }
             Expr::Call(_, args) => {
+                for a in args {
+                    self.collectLocalsExpr(a, out);
+                }
+            }
+            Expr::CallIndirect(target, args) => {
+                self.collectLocalsExpr(target, out);
                 for a in args {
                     self.collectLocalsExpr(a, out);
                 }
@@ -94,6 +112,12 @@ impl<'a> Decomp<'a> {
                 self.collectLocalsExpr(e, out);
             }
             Stmt::Call(_, args) => {
+                for a in args {
+                    self.collectLocalsExpr(a, out);
+                }
+            }
+            Stmt::CallIndirect(target, args) => {
+                self.collectLocalsExpr(target, out);
                 for a in args {
                     self.collectLocalsExpr(a, out);
                 }
@@ -137,11 +161,21 @@ impl<'a> Decomp<'a> {
         }
 
         for t in list.iter_mut() {
-            if let Stmt::Assign(LVal::Named(n), Expr::Call(cn, args)) = &t.stmt {
+            if let Stmt::Assign(LVal::Named(n), rhs) = &t.stmt {
                 if self.tempNames.contains(n) && !used.contains(n) {
-                    let (cn, args) = (cn.clone(), args.clone());
-                    t.stmt = Stmt::Call(cn, args);
-                    changed = true;
+                    match rhs {
+                        Expr::Call(cn, args) => {
+                            let (cn, args) = (cn.clone(), args.clone());
+                            t.stmt = Stmt::Call(cn, args);
+                            changed = true;
+                        }
+                        Expr::CallIndirect(target, args) => {
+                            let (target, args) = (target.clone(), args.clone());
+                            t.stmt = Stmt::CallIndirect(target, args);
+                            changed = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -162,11 +196,21 @@ impl<'a> Decomp<'a> {
                 }
             }
 
-            if let Stmt::Assign(LVal::Named(n), Expr::Call(cn, args)) = s {
+            if let Stmt::Assign(LVal::Named(n), rhs) = s {
                 if self.tempNames.contains(n) && !used.contains(n) {
-                    let (cn, args) = (cn.clone(), args.clone());
-                    *s = Stmt::Call(cn, args);
-                    changed = true;
+                    match rhs {
+                        Expr::Call(cn, args) => {
+                            let (cn, args) = (cn.clone(), args.clone());
+                            *s = Stmt::Call(cn, args);
+                            changed = true;
+                        }
+                        Expr::CallIndirect(target, args) => {
+                            let (target, args) = (target.clone(), args.clone());
+                            *s = Stmt::CallIndirect(target, args);
+                            changed = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -183,11 +227,21 @@ impl<'a> Decomp<'a> {
         for map in edge.iter_mut() {
             for list in map.values_mut() {
                 for t in list.iter_mut() {
-                    if let Stmt::Assign(LVal::Named(n), Expr::Call(cn, args)) = &t.stmt {
+                    if let Stmt::Assign(LVal::Named(n), rhs) = &t.stmt {
                         if names.contains(n) && !used.contains(n) {
-                            let (cn, args) = (cn.clone(), args.clone());
-                            t.stmt = Stmt::Call(cn, args);
-                            changed = true;
+                            match rhs {
+                                Expr::Call(cn, args) => {
+                                    let (cn, args) = (cn.clone(), args.clone());
+                                    t.stmt = Stmt::Call(cn, args);
+                                    changed = true;
+                                }
+                                Expr::CallIndirect(target, args) => {
+                                    let (target, args) = (target.clone(), args.clone());
+                                    t.stmt = Stmt::CallIndirect(target, args);
+                                    changed = true;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -310,9 +364,6 @@ impl<'a> Decomp<'a> {
 
                 if pure {
                     let nodes = Decomp::exprNodes(&rhs, 48);
-                    // Multi-use inlining duplicates the expression at each use.
-                    // Only do it when the expression is small enough that the
-                    // duplication is cheaper to read than a named temporary.
                     let limit = if usesHere <= 1 { 24 } else if usesHere == 2 { 10 } else { 4 };
 
                     if nodes > limit || nodes.saturating_mul(usesHere) > 64 {
@@ -341,16 +392,16 @@ impl<'a> Decomp<'a> {
                     folded = true;
                 } else if usesHere == 1 && totalUses == 1 && idx + 1 < stmtsOut[bi].len() {
                     let before = stmtsOut[bi][idx + 1].stmt.clone();
-                                            let direct = matches!(&before, Stmt::Assign(_, e) if *e == Expr::Reg(n.clone()));
+                    let direct = matches!(&before, Stmt::Assign(_, e) if *e == Expr::Reg(n.clone()));
 
-                        if direct {
-                            if let Stmt::Assign(_, e) = &mut stmtsOut[bi][idx + 1].stmt {
-                                *e = rhs.clone();
-                            }
-
-                            stmtsOut[bi][idx + 1].mergeAddrs(&srcAddrs);
-                            folded = true;
+                    if direct {
+                        if let Stmt::Assign(_, e) = &mut stmtsOut[bi][idx + 1].stmt {
+                            *e = rhs.clone();
                         }
+
+                        stmtsOut[bi][idx + 1].mergeAddrs(&srcAddrs);
+                        folded = true;
+                    }
                 }
 
                 if !folded {
@@ -381,10 +432,19 @@ impl<'a> Decomp<'a> {
         match s {
             Stmt::Assign(LVal::Named(n), rhs) if self.tempNames.contains(n) => {
                 defs.entry(n.clone()).or_default().push(rhs);
-                if let Expr::Call(_, args) = rhs {
-                    for a in args {
-                        self.markLiveTemps(a, live, queue);
+                match rhs {
+                    Expr::Call(_, args) => {
+                        for a in args {
+                            self.markLiveTemps(a, live, queue);
+                        }
                     }
+                    Expr::CallIndirect(target, args) => {
+                        self.markLiveTemps(target, live, queue);
+                        for a in args {
+                            self.markLiveTemps(a, live, queue);
+                        }
+                    }
+                    _ => {}
                 }
             }
             Stmt::Assign(lv, e) => {
@@ -394,6 +454,12 @@ impl<'a> Decomp<'a> {
                 self.markLiveTemps(e, live, queue);
             }
             Stmt::Call(_, args) => {
+                for a in args {
+                    self.markLiveTemps(a, live, queue);
+                }
+            }
+            Stmt::CallIndirect(target, args) => {
+                self.markLiveTemps(target, live, queue);
                 for a in args {
                     self.markLiveTemps(a, live, queue);
                 }
@@ -467,11 +533,16 @@ pub(super) fn collectRhsDeps(e: &Expr, d: &mut RhsDeps) {
         Expr::Local(c) => { d.frames.insert(*c); }
         Expr::StackArg(c) => { d.stackArgs.insert(*c); }
         Expr::Global(a) | Expr::Str(a) => { d.globals.insert(*a); }
-        Expr::Deref(a, _) | Expr::Not(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) => {
+        Expr::Deref(a, _) | Expr::FpMem(a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) | Expr::Trunc(_, a) | Expr::FpUn(_, _, a) | Expr::FpConv(_, a) | Expr::FpFromInt { inner: a, .. } | Expr::FpToInt { inner: a, .. } => {
             if matches!(e, Expr::Deref(_, _)) { d.memory = true; }
             collectRhsDeps(a, d);
         }
-        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) => {
+        Expr::Div(_, a, b) | Expr::Mod(_, a, b) => {
+            d.memory = true;
+            collectRhsDeps(a, d);
+            collectRhsDeps(b, d);
+        }
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) | Expr::FpBin(_, _, a, b) => {
             collectRhsDeps(a, d);
             collectRhsDeps(b, d);
         }
@@ -484,15 +555,21 @@ pub(super) fn collectRhsDeps(e: &Expr, d: &mut RhsDeps) {
             d.memory = true;
             for a in args { collectRhsDeps(a, d); }
         }
+        Expr::CallIndirect(target, args) => {
+            d.memory = true;
+            collectRhsDeps(target, d);
+            for a in args { collectRhsDeps(a, d); }
+        }
         _ => {}
     }
 }
 
 pub(super) fn exprHasCall(e: &Expr) -> bool {
     match e {
-        Expr::Call(_, _) => true,
-        Expr::Deref(a, _) | Expr::Not(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) => exprHasCall(a),
-        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) => exprHasCall(a) || exprHasCall(b),
+        Expr::Call(name, args) if name == "movd" || name == "movq" => args.iter().any(exprHasCall),
+        Expr::Call(_, _) | Expr::CallIndirect(_, _) => true,
+        Expr::Deref(a, _) | Expr::FpMem(a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) | Expr::Trunc(_, a) | Expr::FpUn(_, _, a) | Expr::FpConv(_, a) | Expr::FpFromInt { inner: a, .. } | Expr::FpToInt { inner: a, .. } => exprHasCall(a),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(_, a, b) | Expr::Mod(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) | Expr::FpBin(_, _, a, b) => exprHasCall(a) || exprHasCall(b),
         Expr::Cond(a, b, c) => exprHasCall(a) || exprHasCall(b) || exprHasCall(c),
         _ => false,
     }
@@ -510,6 +587,7 @@ pub(super) fn stmtClobbersRhs(s: &Stmt, d: &RhsDeps) -> bool {
             }
         }
         Stmt::Call(_, args) => d.hasMemory() || args.iter().any(exprHasCall),
+        Stmt::CallIndirect(target, args) => d.hasMemory() || exprHasCall(target) || args.iter().any(exprHasCall),
         Stmt::Return(Some(e)) => exprHasCall(e) && d.hasMemory(),
         Stmt::If(c, inner) => (exprHasCall(c) && d.hasMemory()) || inner.iter().any(|x| stmtClobbersRhs(x, d)),
         Stmt::Opaque(_) => d.hasMemory(),
@@ -526,11 +604,22 @@ pub(super) fn rhsClobbered(rhs: &Expr, stmts: &[TrackedStmt]) -> bool {
 
 pub(super) fn pureExpr(e: &Expr) -> bool {
     match e {
-        Expr::Deref(_, _) | Expr::Call(_, _) => false,
-        Expr::Not(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) => pureExpr(a),
-        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) => pureExpr(a) && pureExpr(b),
+        Expr::Deref(_, _) | Expr::Div(_, _, _) | Expr::Mod(_, _, _) | Expr::CallIndirect(_, _) => false,
+        Expr::Call(name, args) if name == "movd" || name == "movq" => args.iter().all(pureExpr),
+        Expr::Call(_, _) => false,
+        Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) | Expr::Trunc(_, a) | Expr::FpMem(a) => pureExpr(a),
+        Expr::FpUn(_, _, a) | Expr::FpConv(_, a) | Expr::FpFromInt { inner: a, .. } | Expr::FpToInt { inner: a, .. } => pureExpr(a),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) | Expr::FpBin(_, _, a, b) => pureExpr(a) && pureExpr(b),
         Expr::Cond(a, b, c) => pureExpr(a) && pureExpr(b) && pureExpr(c),
         _ => true,
+    }
+}
+
+pub(super) fn repeatableExpr(e: &Expr) -> bool {
+    match e {
+        Expr::Deref(addr, _) => pureExpr(addr),
+        Expr::Trunc(_, a) | Expr::Zx(a) | Expr::Sx(a) | Expr::Neg(a) | Expr::BitNot(a) | Expr::Not(a) => repeatableExpr(a),
+        _ => pureExpr(e),
     }
 }
 
@@ -538,25 +627,112 @@ pub(super) fn substExpr(e: &Expr, name: &str, repl: &Expr) -> Expr {
     match e {
         Expr::Reg(n) if n == name => repl.clone(),
         Expr::Deref(a, s) => Expr::Deref(Box::new(substExpr(a, name, repl)), *s),
+        Expr::FpMem(a) => Expr::FpMem(Box::new(substExpr(a, name, repl))),
         Expr::Not(a) => Expr::Not(Box::new(substExpr(a, name, repl))),
+        Expr::BitNot(a) => Expr::BitNot(Box::new(substExpr(a, name, repl))),
+        Expr::FpBin(op, w, a, b) => Expr::FpBin(*op, *w, Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
+        Expr::FpUn(op, w, a) => Expr::FpUn(*op, *w, Box::new(substExpr(a, name, repl))),
+        Expr::FpConv(w, a) => Expr::FpConv(*w, Box::new(substExpr(a, name, repl))),
+        Expr::FpFromInt { fp_w, int_w, signed, inner } => Expr::FpFromInt { fp_w: *fp_w, int_w: *int_w, signed: *signed, inner: Box::new(substExpr(inner, name, repl)) },
+        Expr::FpToInt { int_w, signed, trunc, inner } => Expr::FpToInt { int_w: *int_w, signed: *signed, trunc: *trunc, inner: Box::new(substExpr(inner, name, repl)) },
+        Expr::FpConst(w, b) => Expr::FpConst(*w, *b),
         Expr::Neg(a) => Expr::Neg(Box::new(substExpr(a, name, repl))),
         Expr::Zx(a) => Expr::Zx(Box::new(substExpr(a, name, repl))),
         Expr::Sx(a) => Expr::Sx(Box::new(substExpr(a, name, repl))),
-        Expr::Add(a, b) => Expr::Add(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
-        Expr::Sub(a, b) => Expr::Sub(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
-        Expr::Mul(a, b) => Expr::Mul(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
-        Expr::And(a, b) => Expr::And(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
-        Expr::Or(a, b) => Expr::Or(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
-        Expr::Xor(a, b) => Expr::Xor(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
-        Expr::Shl(a, b) => Expr::Shl(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
-        Expr::Shr(a, b) => Expr::Shr(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
-        Expr::Sar(a, b) => Expr::Sar(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
+        Expr::Trunc(w, a) => Decomp::mkTrunc(*w, substExpr(a, name, repl)),
+        Expr::Add(a, b) => Decomp::mkAdd(substExpr(a, name, repl), substExpr(b, name, repl)),
+        Expr::Sub(a, b) => Decomp::mkSub(substExpr(a, name, repl), substExpr(b, name, repl)),
+        Expr::Mul(a, b) => Decomp::mkMul(substExpr(a, name, repl), substExpr(b, name, repl)),
+        Expr::Div(s, a, b) => Expr::Div(*s, Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
+        Expr::Mod(s, a, b) => Expr::Mod(*s, Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
+        Expr::And(a, b) => Decomp::mkAnd(substExpr(a, name, repl), substExpr(b, name, repl)),
+        Expr::Or(a, b) => Decomp::mkOr(substExpr(a, name, repl), substExpr(b, name, repl)),
+        Expr::Xor(a, b) => Decomp::mkXor(substExpr(a, name, repl), substExpr(b, name, repl)),
+        Expr::Shl(a, b) => Decomp::mkShift(Expr::Shl, substExpr(a, name, repl), substExpr(b, name, repl)),
+        Expr::Shr(a, b) => Decomp::mkShift(Expr::Shr, substExpr(a, name, repl), substExpr(b, name, repl)),
+        Expr::Sar(a, b) => Decomp::mkShift(Expr::Sar, substExpr(a, name, repl), substExpr(b, name, repl)),
         Expr::Rol(a, b) => Expr::Rol(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
         Expr::Ror(a, b) => Expr::Ror(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
         Expr::Cmp(op, a, b) => Expr::Cmp(op, Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl))),
-        Expr::Cond(a, b, c) => Expr::Cond(Box::new(substExpr(a, name, repl)), Box::new(substExpr(b, name, repl)), Box::new(substExpr(c, name, repl))),
+        Expr::Cond(a, b, c) => Decomp::mkCond(substExpr(a, name, repl), substExpr(b, name, repl), substExpr(c, name, repl)),
         Expr::Call(n, args) => Expr::Call(n.clone(), args.iter().map(|a| substExpr(a, name, repl)).collect()),
+        Expr::CallIndirect(target, args) => Expr::CallIndirect(
+            Box::new(substExpr(target, name, repl)),
+            args.iter().map(|a| substExpr(a, name, repl)).collect(),
+        ),
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reg(n: &str) -> Expr { Expr::Reg(n.into()) }
+    fn c(v: u64) -> Expr { Expr::Const(v) }
+
+    #[test]
+    fn subst_folds_repeated_scaled_add() {
+        let e = Expr::Add(Box::new(reg("t")), Box::new(Expr::Mul(Box::new(reg("t")), Box::new(c(2)))));
+        let r = substExpr(&e, "t", &reg("x"));
+        assert_eq!(r, Expr::Mul(Box::new(reg("x")), Box::new(c(3))), "{:?}", r);
+        let e2 = Expr::Add(
+            Box::new(Expr::Mul(Box::new(reg("t")), Box::new(c(2)))),
+            Box::new(Expr::Mul(Box::new(reg("t")), Box::new(c(4)))),
+        );
+        let r2 = substExpr(&e2, "t", &reg("x"));
+        assert_eq!(r2, Expr::Mul(Box::new(reg("x")), Box::new(c(6))), "{:?}", r2);
+    }
+
+    #[test]
+    fn subst_does_not_duplicate_side_effects() {
+        let load = Expr::Deref(Box::new(reg("p")), 4);
+        let e = Expr::Add(Box::new(reg("t")), Box::new(Expr::Mul(Box::new(reg("t")), Box::new(c(2)))));
+        let r = substExpr(&e, "t", &load);
+        assert!(matches!(r, Expr::Add(_, _)), "{:?}", r);
+    }
+
+    #[test]
+    fn subst_folds_boolean_condition_select() {
+        let cond = Expr::Cmp("<", Box::new(reg("a")), Box::new(reg("b")));
+        let boolCond = Expr::Cond(Box::new(cond.clone()), Box::new(c(1)), Box::new(c(0)));
+        let sel = Expr::Cond(Box::new(reg("t")), Box::new(c(7)), Box::new(c(9)));
+        let r = substExpr(&sel, "t", &boolCond);
+        assert_eq!(r, Expr::Cond(Box::new(cond), Box::new(c(7)), Box::new(c(9))), "{:?}", r);
+        let neg = Expr::Cond(Box::new(reg("t")), Box::new(c(9)), Box::new(c(7)));
+        let rn = substExpr(&neg, "t", &boolCond);
+        assert!(matches!(rn, Expr::Cond(_, _, _)), "{:?}", rn);
+    }
+
+    #[test]
+    fn subst_folds_static_select() {
+        let e = Expr::Cond(Box::new(c(1)), Box::new(c(4)), Box::new(c(5)));
+        let r = substExpr(&e, "unused", &reg("x"));
+        assert_eq!(r, c(4));
+    }
+
+    #[test]
+    fn pure_and_call_detection() {
+        let load = Expr::Deref(Box::new(reg("p")), 8);
+        let call = Expr::Call("f".into(), vec![reg("a")]);
+        assert!(!pureExpr(&load));
+        assert!(!pureExpr(&call));
+        assert!(pureExpr(&Expr::Add(Box::new(reg("a")), Box::new(c(1)))));
+        assert!(exprHasCall(&Expr::Add(Box::new(call.clone()), Box::new(c(1)))));
+        assert!(!exprHasCall(&load));
+    }
+
+    #[test]
+    fn count_uses_tracks_nested_expressions() {
+        let temps: HashSet<String> = ["t1".to_string(), "t2".to_string()].into_iter().collect();
+        let e = Expr::Add(
+            Box::new(Expr::Trunc(4, Box::new(reg("t1")))),
+            Box::new(Expr::Cond(Box::new(reg("t2")), Box::new(reg("t1")), Box::new(c(0)))),
+        );
+        let mut out = HashMap::new();
+        countUsesExpr(&e, &temps, &mut out);
+        assert_eq!(out.get("t1"), Some(&2));
+        assert_eq!(out.get("t2"), Some(&1));
     }
 }
 
@@ -568,6 +744,12 @@ pub(super) fn substStmt(s: &mut Stmt, name: &str, repl: &Expr) {
         }
         Stmt::Assign(_, e) => *e = substExpr(e, name, repl),
         Stmt::Call(_, args) => {
+            for a in args.iter_mut() {
+                *a = substExpr(a, name, repl);
+            }
+        }
+        Stmt::CallIndirect(target, args) => {
+            **target = substExpr(target, name, repl);
             for a in args.iter_mut() {
                 *a = substExpr(a, name, repl);
             }
@@ -602,8 +784,8 @@ pub(super) fn countUsesExpr(e: &Expr, temps: &HashSet<String>, out: &mut HashMap
         Expr::Reg(n) if temps.contains(n) => {
             *out.entry(n.clone()).or_default() += 1;
         }
-        Expr::Deref(a, _) | Expr::Not(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) => countUsesExpr(a, temps, out),
-        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) => {
+        Expr::Deref(a, _) | Expr::FpMem(a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) | Expr::Trunc(_, a) | Expr::FpUn(_, _, a) | Expr::FpConv(_, a) | Expr::FpFromInt { inner: a, .. } | Expr::FpToInt { inner: a, .. } => countUsesExpr(a, temps, out),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(_, a, b) | Expr::Mod(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) | Expr::FpBin(_, _, a, b) => {
             countUsesExpr(a, temps, out);
             countUsesExpr(b, temps, out);
         }
@@ -613,6 +795,12 @@ pub(super) fn countUsesExpr(e: &Expr, temps: &HashSet<String>, out: &mut HashMap
             countUsesExpr(c, temps, out);
         }
         Expr::Call(_, args) => {
+            for a in args {
+                countUsesExpr(a, temps, out);
+            }
+        }
+        Expr::CallIndirect(target, args) => {
+            countUsesExpr(target, temps, out);
             for a in args {
                 countUsesExpr(a, temps, out);
             }
@@ -633,6 +821,12 @@ pub(super) fn countUsesStmt(s: &Stmt, temps: &HashSet<String>, out: &mut HashMap
                 countUsesExpr(a, temps, out);
             }
         }
+        Stmt::CallIndirect(target, args) => {
+            countUsesExpr(target, temps, out);
+            for a in args {
+                countUsesExpr(a, temps, out);
+            }
+        }
         Stmt::Return(Some(e)) => countUsesExpr(e, temps, out),
         Stmt::If(c, inner) => {
             countUsesExpr(c, temps, out);
@@ -647,8 +841,8 @@ pub(super) fn countUsesStmt(s: &Stmt, temps: &HashSet<String>, out: &mut HashMap
 pub(super) fn countUsesExprName(e: &Expr, name: &str, out: &mut usize) {
     match e {
         Expr::Reg(n) if n == name => *out += 1,
-        Expr::Deref(a, _) | Expr::Not(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) => countUsesExprName(a, name, out),
-        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) => {
+        Expr::Deref(a, _) | Expr::FpMem(a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) | Expr::Trunc(_, a) | Expr::FpUn(_, _, a) | Expr::FpConv(_, a) | Expr::FpFromInt { inner: a, .. } | Expr::FpToInt { inner: a, .. } => countUsesExprName(a, name, out),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(_, a, b) | Expr::Mod(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) | Expr::FpBin(_, _, a, b) => {
             countUsesExprName(a, name, out);
             countUsesExprName(b, name, out);
         }
@@ -658,6 +852,12 @@ pub(super) fn countUsesExprName(e: &Expr, name: &str, out: &mut usize) {
             countUsesExprName(c, name, out);
         }
         Expr::Call(_, args) => {
+            for a in args {
+                countUsesExprName(a, name, out);
+            }
+        }
+        Expr::CallIndirect(target, args) => {
+            countUsesExprName(target, name, out);
             for a in args {
                 countUsesExprName(a, name, out);
             }
@@ -674,6 +874,12 @@ pub(super) fn countUsesStmtName(s: &Stmt, name: &str, out: &mut usize) {
         }
         Stmt::Assign(_, e) => countUsesExprName(e, name, out),
         Stmt::Call(_, args) => {
+            for a in args {
+                countUsesExprName(a, name, out);
+            }
+        }
+        Stmt::CallIndirect(target, args) => {
+            countUsesExprName(target, name, out);
             for a in args {
                 countUsesExprName(a, name, out);
             }

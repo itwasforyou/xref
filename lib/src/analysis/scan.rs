@@ -448,7 +448,6 @@ pub fn parsePattern(pattern: &str) -> Result<(Vec<u8>, Vec<bool>), String> {
     let mut bytes: Vec<u8> = Vec::new();
     let mut mask: Vec<bool> = Vec::new();
 
-    // string form: "text" or text with quotes
     let trimmed = pattern.trim();
 
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
@@ -617,7 +616,6 @@ pub fn search(data: &[u8], parsed: &Parsed, a: &Analysis, query: &str, limit: us
         }
     }
 
-    // raw ASCII in binary (not in string table)
     if hits.len() < limit && q.len() >= 4 && q.is_ascii() {
         let needle = q.as_bytes();
         let mut off = 0usize;

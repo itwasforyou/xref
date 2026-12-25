@@ -470,19 +470,14 @@ pub fn parse(data: &[u8]) -> Result<Parsed, String> {
     let mut entropyBudget = ENTROPY_BUDGET;
 
     for (sectname, sseg, addr, size, offset, prot, reserved1, sflags) in &segmentSections {
-        // Object files (MH_OBJECT) place the first section (__TEXT,__text) at address 0.
         if *size == 0 || (*addr == 0 && fileType != 1) {
             continue;
         }
 
         let sectType = sflags & 0xff;
         let zerofill = sectType == 1 || sectType == 0xc;
-        // The __TEXT segment is mapped r-x even for data sections such as __const and
-        // __cstring, so mark only real instruction sections as executable.
         let exec = sflags & 0x8000_0400 != 0
             || matches!(sectname.as_str(), "__text" | "__stubs" | "__stub_helper" | "__textcoal_nt" | "__StaticInit");
-        // Object files carry no real protection bits (their segment is usually rwx),
-        // so use the segment name to decide which sections are writable data.
         let write = if fileType == 1 {
             zerofill || matches!(sseg.as_str(), "__DATA" | "__DATA_CONST" | "__DATA_DIRTY" | "__OBJC")
         } else {

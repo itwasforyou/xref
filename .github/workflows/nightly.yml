@@ -1,0 +1,57 @@
+name: Nightly
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Nightly tag to publish (for example 0.1.1.nightly-12/25)"
+        required: true
+        type: string
+  push:
+    tags:
+      - "0.1.1.nightly-12/25"
+
+permissions:
+  contents: write
+
+jobs:
+  nightly:
+    name: Build Windows nightly
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run library tests
+        run: cargo test -q -p lib --lib
+
+      - name: Run regression suites
+        run: |
+          cargo test -q -p lib --test decompiler_regressions
+          cargo test -q -p lib --test fp_simd_regressions
+          cargo test -q -p lib --test nightly_regressions
+          cargo test -q -p lib --test real
+
+      - name: Build and publish pre-release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseName: "xref nightly (${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }})"
+          releaseBody: "Experimental nightly build. Not a stable release."
+          releaseDraft: true
+          prerelease: true
+          args: "--bundles nsis"

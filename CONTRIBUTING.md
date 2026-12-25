@@ -34,22 +34,16 @@ npm install
 Run commands from the repository root.
 
 ```bash
-# Frontend typecheck and production bundle
 npm run build
 
-# Rust engine library build
 cargo build --release -p lib
 
-# Engine library unit tests
 cargo test -q -p lib --lib
 
-# Full engine test suite (fixture tests included)
 cargo test -q -p lib
 
-# Run the desktop app in development
 npm run tauri dev
 
-# Build the release desktop app
 npm run tauri build
 ```
 

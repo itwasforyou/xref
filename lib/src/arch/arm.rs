@@ -575,7 +575,6 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(i);
     }
 
-    // BX / BLX register
     if (w & 0x0ffffff0) == 0x012fff10 || (w & 0x0ffffff0) == 0x012fff30 {
         let isLink = (w & 0x20) != 0;
         let rm = w & 15;
@@ -586,14 +585,12 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(i);
     }
 
-    // BXJ
     if (w & 0x0ffffff0) == 0x012fff20 {
         let mut i = build(address, format!("bxj{}", sfx), vec![Operand::Reg(rname(w & 15))], Op::Other, cond, Flow::Indirect, None, false);
         i.bytes = bytes[..4].to_vec();
         return Ok(i);
     }
 
-    // B / BL
     if (w & 0x0e000000) == 0x0a000000 {
         let link = (w & 0x01000000) != 0;
         let imm = sext(w & 0xffffff, 24) << 2;
@@ -611,14 +608,12 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(insn);
     }
 
-    // SVC
     if (w & 0x0f000000) == 0x0f000000 {
         let mut i = build(address, format!("svc{}", sfx), vec![Operand::Imm((w & 0xffffff) as i64)], Op::Syscall, cond, Flow::Next, None, false);
         i.bytes = bytes[..4].to_vec();
         return Ok(i);
     }
 
-    // BKPT
     if (w & 0x0ff000f0) == 0x01200070 {
         let imm = (((w >> 8) & 0xfff0) | (w & 15)) as i64;
         let mut i = build(address, "bkpt".into(), vec![Operand::Imm(imm)], Op::Halt, 14, Flow::Halt, None, false);
@@ -626,7 +621,6 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(i);
     }
 
-    // NOP / hints
     if (w & 0x0fffffff) == 0x0320f000 {
         let imm = (w & 0xff) as i64;
         let mut i = build(address, if imm == 0 { "nop".into() } else { format!("hint{}", sfx) }, if imm == 0 { Vec::new() } else { vec![Operand::Imm(imm)] }, Op::Nop, cond, Flow::Next, None, false);
@@ -634,7 +628,6 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(i);
     }
 
-    // Multiply / multiply accumulate
     if (w & 0x0fc000f0) == 0x00000090 {
         let acc = (w >> 21) & 1 != 0;
         let sets = (w >> 20) & 1 != 0;
@@ -649,7 +642,6 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(i);
     }
 
-    // Long multiply
     if (w & 0x0f8000f0) == 0x00800090 {
         let signed = (w >> 22) & 1 != 0;
         let acc = (w >> 21) & 1 != 0;
@@ -665,7 +657,6 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(i);
     }
 
-    // Extra load/store (halfword, signed, double)
     if (w & 0x0e000090) == 0x00000090 && ((w >> 5) & 3) != 0 {
         let p = (w >> 24) & 1 != 0;
         let u = (w >> 23) & 1 != 0;
@@ -690,7 +681,6 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(i);
     }
 
-    // MOVW / MOVT
     if (w & 0x0fb00000) == 0x03000000 {
         let isTop = (w >> 22) & 1 != 0;
         let rd = (w >> 12) & 15;
@@ -701,7 +691,6 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(i);
     }
 
-    // Data processing
     if (w & 0x0c000000) == 0x00000000 {
         let opcode = (w >> 21) & 15;
         let sets = (w >> 20) & 1 != 0;
@@ -781,7 +770,6 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(i);
     }
 
-    // Load / store single
     if (w & 0x0c000000) == 0x04000000 {
         let immForm = (w >> 25) & 1 == 0;
         let p = (w >> 24) & 1 != 0;
@@ -832,7 +820,6 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(i);
     }
 
-    // LDM / STM / PUSH / POP
     if (w & 0x0e000000) == 0x08000000 {
         let p = (w >> 24) & 1 != 0;
         let u = (w >> 23) & 1 != 0;
@@ -860,14 +847,12 @@ pub fn decodeArm(bytes: &[u8], address: u64) -> Result<Insn, String> {
         return Ok(i);
     }
 
-    // CLZ
     if (w & 0x0fff0ff0) == 0x016f0f10 {
         let mut i = build(address, format!("clz{}", sfx), vec![Operand::Reg(rname((w >> 12) & 15)), Operand::Reg(rname(w & 15))], Op::Other, cond, Flow::Next, None, false);
         i.bytes = bytes[..4].to_vec();
         return Ok(i);
     }
 
-    // Coprocessor / everything else
     insn = build(address, ".word".into(), Vec::new(), Op::Other, cond, Flow::Halt, None, false);
     insn.operands = format!("0x{:08x}", w);
     insn.bytes = bytes[..4].to_vec();
@@ -1064,7 +1049,6 @@ pub fn decodeThumb(bytes: &[u8], address: u64, _is64: bool) -> Result<Insn, Stri
     } else if top == 0x1e || top == 0x1f || top == 0x1d {
         mnemonic = "thumb2".into();
     } else {
-        // 0xBxxx and 0xCxxx and 0xDxxx and 0xExxx ranges
         if (hw & 0xf000) == 0xb000 {
             let sub = (hw >> 8) & 0xf;
             match sub {

@@ -7,13 +7,14 @@ use crate::bin::Parsed;
 use crate::util::types::{PseudoBlock, PseudoCase, PseudoField, PseudoGlobal, PseudoResult, PseudoSignature, PseudoStmt, PseudoStruct, PseudoTiming, PseudoUnsupported, PseudoVar};
 use super::{Analysis, Function};
 
-use super::ir::{Expr, LVal, Stmt, Term};
+use super::ir::{Expr, LVal, Stmt, Term, FpBinOp, FpUnOp};
 use super::frame;
 mod emit;
 mod expr;
 mod graph;
 mod mapping;
 mod print;
+pub mod validate;
 mod types;
 mod usage;
 
@@ -24,6 +25,18 @@ use self::print::{collectUnsupported, renderStmts};
 use self::types::{intTypeName, scalarTypeName};
 
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlagKind {
+    Cmp,
+    FpCmp,
+    Test,
+    Add,
+    Sub,
+    Logic,
+    IncDec,
+    Other,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct State {
     regs: HashMap<String, Expr>,
@@ -31,7 +44,11 @@ struct State {
     fpDelta: Option<i64>,
     stack: Vec<Expr>,
     lastCmp: Option<(Expr, Expr, bool)>,
+    lastFlag: Option<FlagKind>,
+    lastCmpWidth: u8,
     stackKnown: bool,
+    outSlots: HashMap<i64, Expr>,
+    clobbered: HashSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -313,10 +330,30 @@ struct Decomp<'a> {
     tempPointer: HashMap<String, u8>,
     tempFields: HashMap<String, BTreeMap<i64, u8>>,
     paramPointer: HashMap<u32, u8>,
+    fpParamPointer: HashMap<u32, u8>,
     paramFields: HashMap<u32, BTreeMap<i64, u8>>,
     localSigned: HashSet<i64>,
+    localUnsigned: HashSet<i64>,
     paramSigned: HashSet<u32>,
+    paramUnsigned: HashSet<u32>,
+    paramSizes: HashMap<u32, u8>,
+    paramFull: HashSet<u32>,
+    paramScalarInt: HashSet<u32>,
+    paramRegMap: HashMap<String, u32>,
+    paramRegNames: HashMap<u32, String>,
+    fpParamRegs: Vec<(String, u32)>,
+    fpParamWidths: HashMap<u32, u8>,
+    fpReturnWidth: u8,
+    fpReturnReg: Option<String>,
+    narrowDepth: usize,
+    fpDepth: usize,
+    tempSigned: HashSet<String>,
+    tempUnsigned: HashSet<String>,
+    sxDepth: usize,
+    fieldSigned: HashSet<(i64, u8)>,
+    fieldUnsigned: HashSet<(i64, u8)>,
     callReturnTypes: HashMap<String, VarType>,
+    fpCallReturns: HashMap<String, u8>,
     structs: BTreeMap<String, PseudoStruct>,
     arrayBases: HashMap<i64, ArrayType>,
     arrayIndexed: HashSet<i64>,
@@ -369,7 +406,50 @@ impl<'a> Decomp<'a> {
         let methodVtable = a.vtables.iter().find(|v| v.methods.contains(&f.start));
         let methodThis = methodVtable.is_some();
         let methodClass = methodVtable.and_then(|v| v.className.clone());
-        let nParams = (f.frame.params as usize).max(parsedSig.params.len()).min(32);
+        let mut nParams = (f.frame.params as usize).max(parsedSig.params.len()).min(32);
+        let fp = frame::fpAbi(f, parsed);
+        let msvc = arch == "x86-64" && (f.frame.callingConv == "msvc" || fp.callingConv == "msvc");
+        let mut fpParamRegs: Vec<(String, u32)> = Vec::new();
+        let mut fpParamWidths: HashMap<u32, u8> = HashMap::new();
+        let mut fpSlots: HashSet<u32> = HashSet::new();
+
+        if msvc {
+            for u in &fp.used {
+                if let Some(slot) = u.slot {
+                    fpSlots.insert(slot);
+                    let w = if u.width == 4 { 4 } else { 8 };
+                    fpParamWidths.insert(slot, w);
+                    fpParamRegs.push((u.reg.clone(), slot));
+                }
+            }
+        } else {
+            let mut used = fp.used.clone();
+            used.sort_by_key(|u| u.fpIndex);
+            let base = nParams;
+            for (k, u) in used.iter().enumerate() {
+                let idx = (base + k) as u32;
+                let w = if u.width == 4 { 4 } else { 8 };
+                fpParamWidths.insert(idx, w);
+                fpParamRegs.push((u.reg.clone(), idx));
+            }
+        }
+        if let Some(m) = fpParamWidths.keys().max().copied() {
+            nParams = nParams.max(m as usize + 1);
+        }
+        nParams = nParams.min(32);
+        let mut paramRegMap: HashMap<String, u32> = HashMap::new();
+        let mut paramRegNames: HashMap<u32, String> = HashMap::new();
+        for (i, r) in argRegs.iter().enumerate() {
+            if msvc && fpSlots.contains(&(i as u32)) { continue; }
+            let c = canonReg(r, &arch, parsed.bits);
+            paramRegMap.insert(c, i as u32);
+            paramRegNames.entry(i as u32).or_insert_with(|| r.clone());
+        }
+        for (reg, idx) in &fpParamRegs {
+            let c = canonReg(reg, &arch, parsed.bits);
+            paramRegMap.insert(c, *idx);
+            paramRegNames.insert(*idx, reg.clone());
+        }
         let mut paramNames: Vec<String> = (0..nParams).map(|i| {
             if i < f.frame.paramNames.len() {
                 f.frame.paramNames[i].clone()
@@ -396,8 +476,8 @@ impl<'a> Decomp<'a> {
             temps: 0, tempNames: HashSet::new(), tempExprs: HashMap::new(), lifted: 0, cur: Vec::new(), curAddr: f.start, curBlock: 0,
             st: State::default(), notes: Vec::new(), displayName, parsedSig, paramNames, methodThis, methodClass,
             returnType: String::new(), lastCmpAddr: None, localSizes: HashMap::new(), localRefs: HashMap::new(), paramRefs: HashMap::new(),
-            tempRefs: HashMap::new(), localPointer: HashMap::new(), tempPointer: HashMap::new(), tempFields: HashMap::new(), paramPointer: HashMap::new(), paramFields: HashMap::new(),
-            localSigned: HashSet::new(), paramSigned: HashSet::new(), callReturnTypes: HashMap::new(), structs: BTreeMap::new(),
+            tempRefs: HashMap::new(), localPointer: HashMap::new(), tempPointer: HashMap::new(), tempFields: HashMap::new(), paramPointer: HashMap::new(), fpParamPointer: HashMap::new(), paramFields: HashMap::new(),
+            localSigned: HashSet::new(), localUnsigned: HashSet::new(), paramSigned: HashSet::new(), paramUnsigned: HashSet::new(), paramSizes: HashMap::new(), paramFull: HashSet::new(), paramScalarInt: HashSet::new(), paramRegMap, paramRegNames, fpParamRegs, fpParamWidths, fpReturnWidth: if fp.returnsFp { if fp.returnWidth == 4 { 4 } else { 8 } } else { 0 }, fpReturnReg: fp.returnReg.clone(), narrowDepth: 0, fpDepth: 0, tempSigned: HashSet::new(), tempUnsigned: HashSet::new(), sxDepth: 0, fieldSigned: HashSet::new(), fieldUnsigned: HashSet::new(), callReturnTypes: HashMap::new(), fpCallReturns: HashMap::new(), structs: BTreeMap::new(),
             arrayBases: HashMap::new(), arrayIndexed: HashSet::new(), arrayMaxOffset: HashMap::new(), fieldAccesses: HashMap::new(),
             localTypes: HashMap::new(), paramTypes: HashMap::new(), tempTypes: HashMap::new(), globalUses: BTreeMap::new(), blockTermAddrs, blockCondAddrs,
             opts, started: Instant::now(), truncatedReason: None, timing: PseudoTiming::default(),
@@ -484,7 +564,7 @@ impl<'a> Decomp<'a> {
 
                 for &p in &preds[bi] {
                     if p == bi {
-                        if bi != 0 && pass > 0 {
+                        if pass > 0 {
                             match &outStates[p] {
                                 Some(s) => predStates.push(s.clone()),
                                 None => missing = true,
@@ -747,6 +827,29 @@ impl<'a> Decomp<'a> {
         }
         self.timing.emitUs = emitStart.elapsed().as_micros() as u64;
 
+        if let Some(entryPhis) = phis.get(0) {
+            let mut preheader: Vec<PseudoStmt> = Vec::new();
+            for (reg, phi) in entryPhis {
+                if !usedTemps.iter().any(|t| t == phi) {
+                    continue;
+                }
+                let init = initial.regs.get(reg).cloned().unwrap_or_else(|| Expr::Reg(reg.clone()));
+                preheader.push(PseudoStmt {
+                    kind: "assign".to_string(),
+                    text: format!("{} = {};", phi, self.pp(&init, 0)),
+                    address: Some(self.f.start),
+                    addresses: vec![self.f.start],
+                    block: Some(0),
+                    blockStart: Some(self.f.start),
+                    ..Default::default()
+                });
+            }
+            if !preheader.is_empty() {
+                preheader.extend(statements);
+                statements = preheader;
+            }
+        }
+
         let buildStart = Instant::now();
         let needed = self.gotoBlocksFrom(statements.as_slice());
 
@@ -946,8 +1049,8 @@ impl<'a> Decomp<'a> {
             if d > maxd { maxd = d; }
             if maxd > 64 { break; }
             match x {
-                Expr::Deref(a, _) | Expr::Not(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) => stack.push((a, d + 1)),
-                Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) => {
+                Expr::Deref(a, _) | Expr::FpMem(a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) | Expr::Trunc(_, a) | Expr::FpUn(_, _, a) | Expr::FpConv(_, a) | Expr::FpFromInt { inner: a, .. } | Expr::FpToInt { inner: a, .. } => stack.push((a, d + 1)),
+                Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(_, a, b) | Expr::Mod(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) | Expr::FpBin(_, _, a, b) => {
                     stack.push((a, d + 1));
                     stack.push((b, d + 1));
                 }
@@ -959,6 +1062,10 @@ impl<'a> Decomp<'a> {
                 Expr::Call(_, args) => {
                     for a in args { stack.push((a, d + 1)); }
                 }
+                Expr::CallIndirect(target, args) => {
+                    stack.push((target, d + 1));
+                    for a in args { stack.push((a, d + 1)); }
+                }
                 _ => {}
             }
         }
@@ -966,8 +1073,6 @@ impl<'a> Decomp<'a> {
         maxd
     }
 
-    /// Counts expression nodes up to `cap` using an explicit stack so a
-    /// malformed or deeply nested expression can never overflow the call stack.
     pub(super) fn exprNodes(e: &Expr, cap: usize) -> usize {
         let mut count = 0usize;
         let mut stack: Vec<&Expr> = vec![e];
@@ -976,8 +1081,8 @@ impl<'a> Decomp<'a> {
             count += 1;
             if count > cap { break; }
             match x {
-                Expr::Deref(a, _) | Expr::Not(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) => stack.push(a),
-                Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) => {
+                Expr::Deref(a, _) | Expr::FpMem(a) | Expr::Not(a) | Expr::BitNot(a) | Expr::Neg(a) | Expr::Zx(a) | Expr::Sx(a) | Expr::Trunc(_, a) | Expr::FpUn(_, _, a) | Expr::FpConv(_, a) | Expr::FpFromInt { inner: a, .. } | Expr::FpToInt { inner: a, .. } => stack.push(a),
+                Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(_, a, b) | Expr::Mod(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::Sar(a, b) | Expr::Rol(a, b) | Expr::Ror(a, b) | Expr::Cmp(_, a, b) | Expr::FpBin(_, _, a, b) => {
                     stack.push(a);
                     stack.push(b);
                 }
@@ -987,6 +1092,10 @@ impl<'a> Decomp<'a> {
                     stack.push(c);
                 }
                 Expr::Call(_, args) => {
+                    for a in args { stack.push(a); }
+                }
+                Expr::CallIndirect(target, args) => {
+                    stack.push(target);
                     for a in args { stack.push(a); }
                 }
                 _ => {}
@@ -1102,8 +1211,6 @@ impl<'a> Decomp<'a> {
         self.paramNames.get(i as usize).cloned().unwrap_or_else(|| self.f.frame.paramName(i))
     }
 
-    /// Maps a direct parameter expression or a stack-argument slot to its
-    /// parameter index in the declared parameter list.
     pub(super) fn paramIndexOf(&self, e: &Expr) -> Option<u32> {
         match e {
             Expr::Param(i) => Some(*i),
@@ -1173,37 +1280,157 @@ impl<'a> Decomp<'a> {
         let mut st = State::default();
 
         for (i, r) in self.f.frame.paramRegs.iter().enumerate() {
-            if (i as u32) < self.nRegParams {
-                st.regs.insert(r.clone(), Expr::Param(i as u32));
+            if let Some(name) = self.paramRegNames.get(&(i as u32)) {
+                if name != r {
+                    continue;
+                }
             }
+            if (i as u32) < self.nRegParams {
+                st.regs.insert(self.canon(r), Expr::Param(i as u32));
+            }
+        }
+        for (reg, idx) in &self.fpParamRegs {
+            st.regs.insert(self.canon(reg), Expr::Param(*idx));
         }
 
         st.stackKnown = true;
         st
     }
 
+    fn isVectorRegName(name: &str) -> bool {
+        let n = name.trim_start_matches('%');
+        if n.starts_with("xmm") || n.starts_with("ymm") || n.starts_with("zmm") || n.starts_with("mm") || n.starts_with("st") {
+            return true;
+        }
+        let mut ch = n.chars();
+        if let Some(c) = ch.next() {
+            if matches!(c, 'q' | 'd' | 's' | 'v') && ch.clone().next().map(|x| x.is_ascii_digit()).unwrap_or(false) {
+                return ch.all(|x| x.is_ascii_digit());
+            }
+        }
+        false
+    }
+
+    fn wrapForWidth(&self, e: Expr, w: u8) -> Expr {
+        if w == 0 || w >= self.ptr as u8 || w > 8 {
+            e
+        } else {
+            Decomp::mkTrunc(w, e)
+        }
+    }
+
+    fn stripTrunc(e: &Expr) -> &Expr {
+        match e {
+            Expr::Trunc(_, inner) => Decomp::stripTrunc(inner),
+            _ => e,
+        }
+    }
+
     fn readReg(&self, r: &str) -> Expr {
+        let raw = r.trim_start_matches('%');
         let c = self.canon(r);
 
         if c == "xzr" { return Expr::Const(0); }
         if self.isSp(&c) { return Expr::Sp; }
 
+        if self.arch == "x86-64" || self.arch == "x86" {
+            let parent = match (raw, self.bits >= 64) {
+                ("ah", true) => Some("rax"), ("ch", true) => Some("rcx"),
+                ("dh", true) => Some("rdx"), ("bh", true) => Some("rbx"),
+                ("ah", false) => Some("eax"), ("ch", false) => Some("ecx"),
+                ("dh", false) => Some("edx"), ("bh", false) => Some("ebx"),
+                _ => None,
+            };
+            if let Some(parent) = parent {
+                let base = self.readReg(parent);
+                return Decomp::mkTrunc(1, Decomp::mkShift(Expr::Shr, base, Expr::Const(8)));
+            }
+        }
+
         if let Some(e) = self.st.regs.get(&c) {
-            return e.clone();
+            if Self::isVectorRegName(raw) {
+                return e.clone();
+            }
+            let w = Self::regWidth(raw);
+            if w == 0 || w >= self.ptr as u8 {
+                return e.clone();
+            }
+            if let Expr::Trunc(ew, _) = e {
+                if *ew <= w {
+                    return e.clone();
+                }
+            }
+            return Decomp::mkTrunc(w, e.clone());
+        }
+
+        if Self::isVectorRegName(raw) {
+            return Expr::Reg(c);
+        }
+
+        if !self.st.clobbered.contains(&c) {
+            if let Some(&i) = self.paramRegMap.get(&c) {
+                if (i as usize) < self.paramNames.len() && i < 32 {
+                    let p = Expr::Param(i);
+                    if Self::isVectorRegName(raw) {
+                        return p;
+                    }
+                    let w = Self::regWidth(raw);
+                    return if w == 0 || w >= self.ptr as u8 { p } else { Decomp::mkTrunc(w, p) };
+                }
+            }
         }
 
         Expr::Reg(c)
     }
 
-    fn setReg(&mut self, d: &str, e: Expr) {
+    fn setRegW(&mut self, d: &str, e: Expr, width: u8) {
         let c = self.canon(d);
 
         if self.isSp(&c) || c == "xzr" {
             return;
         }
 
+        let raw = d.trim_start_matches('%');
+        let vec = Self::isVectorRegName(raw);
+        let w = if width != 0 { width } else { Self::regWidth(raw) };
+        let e = if vec { e } else { self.wrapForWidth(e, w) };
         let e = self.materialize(e);
+        let e = if !vec && w > 0 && w < 4 && (self.arch == "x86-64" || self.arch == "x86") {
+            let high = matches!(raw, "ah" | "ch" | "dh" | "bh");
+            if high {
+                let parent = match (raw, self.bits >= 64) {
+                    ("ah", true) => "rax", ("ch", true) => "rcx", ("dh", true) => "rdx", ("bh", true) => "rbx",
+                    ("ah", false) => "eax", ("ch", false) => "ecx", ("dh", false) => "edx", ("bh", false) => "ebx",
+                    _ => unreachable!(),
+                };
+                let base = self.st.regs.get(&c).cloned().unwrap_or_else(|| self.readReg(parent));
+                let cleared = Decomp::mkAnd(base, Expr::Const(!0xff00u64));
+                let byte = Decomp::mkTrunc(1, e);
+                let shifted = Expr::Shl(Box::new(byte), Box::new(Expr::Const(8)));
+                Decomp::mkOr(cleared, shifted)
+            } else {
+                let mask = (1u64 << (w as u32 * 8)) - 1;
+                let old = self.st.regs.get(&c).cloned().unwrap_or_else(|| Expr::Reg(c.clone()));
+                let cleared = Decomp::mkAnd(old, Expr::Const(!mask));
+                Decomp::mkOr(cleared, e)
+            }
+        } else {
+            e
+        };
+        self.st.clobbered.insert(c.clone());
         self.st.regs.insert(c, e);
+    }
+
+    fn setReg(&mut self, d: &str, e: Expr) {
+        self.setRegW(d, e, 0);
+    }
+
+    fn operandWidth(&self, op: &Operand) -> u8 {
+        match op {
+            Operand::Reg(r) => Self::regWidth(r),
+            Operand::Mem(m) => m.size,
+            Operand::Imm(_) => 0,
+        }
     }
 
     fn memBaseExpr(&self, m: &MemRef) -> Expr {
@@ -1285,9 +1512,6 @@ impl<'a> Decomp<'a> {
                         return Place::Expr(self.memBaseExprMode(m, false));
                     }
 
-                    // Unknown stack state: keep the raw stack-pointer expression
-                    // instead of classifying it as an argument or a local of
-                    // the entry frame.
                     return Place::Expr(self.memBaseExpr(m));
                 }
 
@@ -1299,8 +1523,6 @@ impl<'a> Decomp<'a> {
                             return Place::Coord(c);
                         }
 
-                        // Far outside the plausible frame/argument window (junk
-                        // or computed displacement): keep the register expression.
                         return Place::Expr(self.memBaseExprMode(m, false));
                     }
                 }
@@ -1328,6 +1550,7 @@ impl<'a> Decomp<'a> {
                 if self.isArgCoord(c) {
                     Expr::StackArg(c)
                 } else {
+                    self.st.outSlots.remove(&c);
                     Expr::Deref(Box::new(Expr::Local(c)), m.size)
                 }
             }
@@ -1342,12 +1565,13 @@ impl<'a> Decomp<'a> {
         }
     }
 
-    fn memAddrForLea(&self, m: &MemRef) -> Expr {
+    fn memAddrForLea(&mut self, m: &MemRef) -> Expr {
         match self.memPlace(m) {
             Place::Coord(c) => {
                 if self.isArgCoord(c) {
                     Expr::StackArg(c)
                 } else {
+                    self.st.outSlots.remove(&c);
                     Expr::Local(c)
                 }
             }
@@ -1398,10 +1622,8 @@ impl<'a> Decomp<'a> {
                 args.push(e);
                 if args.len() >= want.min(maxArgs) { break; }
             }
-            if let Some(t) = indirect {
-                if let Some(pos) = args.iter().position(|a| a == t) {
-                    args.remove(pos);
-                }
+            if indirect.is_some() && args.last() == indirect {
+                args.pop();
             }
             return self.checkAndMaterializeCallArgs(args);
         }
@@ -1441,10 +1663,19 @@ impl<'a> Decomp<'a> {
 
         if known.is_none() {
             while !args.is_empty() && *untouched.last().unwrap_or(&false) {
+                if indirect.is_some() && args.last() == indirect {
+                    args.pop();
+                    untouched.pop();
+                    continue;
+                }
                 let last = args.last().unwrap();
                 let prev = if args.len() >= 2 { Some(&args[args.len() - 2]) } else { None };
-                let prevLocal = matches!(prev, Some(Expr::Local(_))) || matches!(prev, Some(Expr::Deref(inner, _)) if matches!(inner.as_ref(), Expr::Local(_)));
-                let keepParam = matches!(last, Expr::Param(_)) && prev != Some(last) && !prevLocal;
+                let prevLocal = prev.map(|p| {
+                    let sp = Decomp::stripTrunc(p);
+                    matches!(sp, Expr::Local(_)) || matches!(sp, Expr::Deref(inner, _) if matches!(inner.as_ref(), Expr::Local(_)))
+                }).unwrap_or(false);
+                let prevSame = prev.map(|p| Decomp::stripTrunc(p) == Decomp::stripTrunc(last)).unwrap_or(false);
+                let keepParam = matches!(last, Expr::Param(_)) && !prevSame && !prevLocal;
                 if keepParam {
                     break;
                 }
@@ -1454,25 +1685,41 @@ impl<'a> Decomp<'a> {
             }
         }
 
-        while let Some(e) = self.st.stack.pop() {
-            if known.is_some() && args.len() >= totalWant {
-                break;
+        let mut stack_need = if known.is_some() {
+            totalWant.saturating_sub(args.len())
+        } else {
+            maxArgs.saturating_sub(args.len())
+        };
+        if stack_need > 0 && self.st.stackKnown {
+            let msvc = self.f.frame.callingConv == "msvc" && self.arch == "x86-64";
+            let base = if msvc { self.st.spDelta.wrapping_add(0x20) } else { self.st.spDelta };
+            let ptr = self.ptr;
+            let mut k = 0i64;
+            while stack_need > 0 {
+                let coord = base.wrapping_add(k * ptr);
+                if self.f.frame.overlapsLocalRead(coord, ptr) { break; }
+                let Some(v) = self.st.outSlots.get(&coord).cloned() else { break; };
+                args.push(v);
+                stack_need -= 1;
+                k += 1;
             }
+        }
+
+        while stack_need > 0 {
+            let Some(e) = self.st.stack.pop() else { break; };
             if known.is_none() && matches!(&e, Expr::Reg(_)) {
                 continue;
             }
-
             args.push(e);
+            stack_need -= 1;
 
             if args.len() >= maxArgs {
                 break;
             }
         }
 
-        if let Some(t) = indirect {
-            if let Some(pos) = args.iter().position(|a| a == t) {
-                args.remove(pos);
-            }
+        if indirect.is_some() && args.last() == indirect {
+            args.pop();
         }
         self.checkAndMaterializeCallArgs(args)
     }
@@ -1506,26 +1753,22 @@ impl<'a> Decomp<'a> {
         format!("sub_{:x}", t)
     }
 
-    fn memCallName(&self, slot: u64) -> String {
+    fn memCallName(&self, slot: u64) -> Option<String> {
         if let Some(n) = self.a.importsBySlot.get(&slot) {
-            return Decomp::cleanSymbol(n);
+            return Some(Decomp::cleanSymbol(n));
         }
 
         if let Some(n) = self.a.labels.get(&slot) {
-            return Decomp::cleanSymbol(n);
+            return Some(Decomp::cleanSymbol(n));
         }
 
         if let Some(r) = self.a.relocs.iter().find(|r| r.address == slot) {
             if let Some(name) = &r.symbol {
-                return Decomp::cleanSymbol(name);
+                return Some(Decomp::cleanSymbol(name));
             }
         }
 
-        if let Some(name) = self.vtableMethod(slot, 0) {
-            return name;
-        }
-
-        format!("(*{})", self.globalName(slot))
+        self.vtableMethod(slot, 0)
     }
 
     fn vtableMethod(&self, vaddr: u64, off: i64) -> Option<String> {
@@ -1575,24 +1818,6 @@ impl<'a> Decomp<'a> {
         }
     }
 
-    fn indirectName(&self, e: &Expr) -> String {
-        match e {
-            Expr::Deref(inner, _) => {
-                if let Some(name) = self.vtableTarget(inner) {
-                    return name;
-                }
-                match inner.as_ref() {
-                    Expr::Global(a) | Expr::Str(a) => format!("(*{})", self.globalName(*a)),
-                    Expr::Local(c) => format!("(*{})", self.localName(*c)),
-                    other => format!("(*{})", self.pp(other, 0)),
-                }
-            }
-            Expr::Local(c) => format!("(*{})", self.localName(*c)),
-            Expr::Reg(n) => format!("(*{})", n),
-            _ => format!("(*{})", self.pp(e, 12)),
-        }
-    }
-
     fn isSkipCall(name: &str) -> bool {
         let n = name.to_ascii_lowercase();
         let cut = n.rsplit('!').next().unwrap_or(&n);
@@ -1600,50 +1825,102 @@ impl<'a> Decomp<'a> {
     }
 
     fn doCall(&mut self, insn: &Insn) {
-        let mut indirectTarget: Option<Expr> = None;
-        let name = if let Some(t) = insn.target {
-            self.callNameAt(t)
+        enum CallTarget {
+            Direct(String),
+            Indirect(Expr),
+        }
+        let target = if let Some(t) = insn.target {
+            CallTarget::Direct(self.callNameAt(t))
         } else if let Some(slot) = insn.memAddr {
-            self.memCallName(slot)
+            match self.memCallName(slot) {
+                Some(name) => CallTarget::Direct(name),
+                None => CallTarget::Indirect(Expr::Deref(Box::new(Expr::Global(slot)), self.ptr as u8)),
+            }
         } else if let Some(Operand::Reg(r)) = insn.ops.first() {
             let e = self.readReg(r);
-            let name = self.indirectName(&e);
-            indirectTarget = Some(e);
-            name
+            let vname = match &e { Expr::Deref(inner, _) => self.vtableTarget(inner), _ => None };
+            match vname {
+                Some(name) => CallTarget::Direct(name),
+                None => CallTarget::Indirect(e),
+            }
         } else if let Some(Operand::Mem(m)) = insn.ops.first() {
             let e = self.memRead(m);
-            let name = self.indirectName(&e);
-            indirectTarget = Some(e);
-            name
+            let vname = match &e { Expr::Deref(inner, _) => self.vtableTarget(inner), _ => None };
+            match vname {
+                Some(name) => CallTarget::Direct(name),
+                None => CallTarget::Indirect(e),
+            }
         } else {
-            "sub_unknown".into()
+            CallTarget::Direct("sub_unknown".into())
+        };
+        let name = match &target {
+            CallTarget::Direct(name) => Some(name.clone()),
+            CallTarget::Indirect(_) => None,
+        };
+        let indirectTarget = match &target {
+            CallTarget::Direct(_) => None,
+            CallTarget::Indirect(e) => Some(e.clone()),
         };
 
-        if Decomp::isSkipCall(&name) {
-            return;
+        if let Some(name) = &name {
+            if Decomp::isSkipCall(name) {
+                return;
+            }
         }
 
         let callee = insn.target.and_then(|t| self.a.funcsByStart.get(&t).copied());
+        let calleeFpRetWidth = callee.and_then(|ci| {
+            let fpa = frame::fpAbi(&self.a.functions[ci], self.parsed);
+            if fpa.returnsFp { Some(if fpa.returnWidth == 4 { 4u8 } else { 8u8 }) } else { None }
+        });
         let condExpr = if insn.cond.is_some() { Some(self.makeCondExpr(insn)) } else { None };
         let args = self.callArgs(callee, indirectTarget.as_ref());
 
         for r in self.clobbered() {
-            self.st.regs.remove(&r);
+            let c = self.canon(&r);
+            self.st.regs.remove(&c);
+            self.st.clobbered.insert(c);
+        }
+        let vecClobber: Vec<String> = if self.arch == "arm64" {
+            (0..32).filter(|i| !(8..=15).contains(i)).map(|i| format!("v{}", i)).collect()
+        } else if self.arch == "x86-64" || self.arch == "x86" {
+            let n = if self.arch == "x86-64" && self.f.frame.callingConv == "msvc" { 6 } else { 16 };
+            (0..n).map(|i| format!("xmm{}", i)).collect()
+        } else {
+            Vec::new()
+        };
+        for c in vecClobber {
+            self.st.regs.remove(&c);
+            self.st.clobbered.insert(c);
         }
 
         let ret = self.retReg();
-        self.st.regs.remove(&ret);
+        let retc = self.canon(&ret);
+        self.st.regs.remove(&retc);
+        self.st.clobbered.insert(retc.clone());
         self.st.lastCmp = None;
+        self.st.lastFlag = None;
+        self.st.lastCmpWidth = 0;
         self.lastCmpAddr = None;
+        self.st.outSlots.clear();
 
+        if let (Some(w), Some(n)) = (calleeFpRetWidth, name.as_ref()) { self.fpCallReturns.insert(n.clone(), w); }
+        let callExpr = match target {
+            CallTarget::Direct(n) => Expr::Call(n, args),
+            CallTarget::Indirect(t) => Expr::CallIndirect(Box::new(t), args),
+        };
         if let Some(c) = condExpr {
             let t = self.newTemp();
-            let call = Stmt::Assign(LVal::Named(t), Expr::Call(name, args));
+            let call = Stmt::Assign(LVal::Named(t), callExpr);
             self.push(Stmt::If(c, vec![call]));
         } else {
             let t = self.newTemp();
-            self.push(Stmt::Assign(LVal::Named(t.clone()), Expr::Call(name, args)));
-            self.st.regs.insert(ret, Expr::Reg(t));
+            self.push(Stmt::Assign(LVal::Named(t.clone()), callExpr));
+            self.st.regs.insert(retc, Expr::Reg(t.clone()));
+            if calleeFpRetWidth.is_some() {
+                let fr = if self.arch == "arm64" { "v0" } else { "xmm0" };
+                self.st.regs.insert(fr.to_string(), Expr::Reg(t));
+            }
         }
     }
 
@@ -1761,9 +2038,6 @@ impl<'a> Decomp<'a> {
         if let Some(slot) = self.blockCondAddrs.get_mut(self.curBlock) {
             *slot = addrs;
         }
-        // A branch whose condition is provably constant (for example two
-        // known constants compared against each other) is an unconditional
-        // jump. Fold it so dead arms do not appear as real branches.
         if let Some(taken) = Decomp::staticCond(&cond) {
             let chosen = if taken { t } else { f2 };
             if let Some(b) = chosen {
@@ -1803,11 +2077,19 @@ impl<'a> Decomp<'a> {
             let args = self.callArgs(None, None);
             self.st.lastCmp = None;
             self.lastCmpAddr = None;
+            let call = match name {
+                Some(name) => Expr::Call(name, args),
+                None => Expr::CallIndirect(Box::new(Expr::Deref(Box::new(Expr::Global(slot)), self.ptr as u8)), args),
+            };
 
             if self.f.frame.returnsValue {
-                self.push(Stmt::Return(Some(Expr::Call(name, args))));
+                self.push(Stmt::Return(Some(call)));
             } else {
-                self.push(Stmt::Call(name, args));
+                match call {
+                    Expr::Call(name, args) => self.push(Stmt::Call(name, args)),
+                    Expr::CallIndirect(target, args) => self.push(Stmt::CallIndirect(target, args)),
+                    _ => {}
+                }
             }
 
             return Term::Stop;
@@ -1842,7 +2124,7 @@ impl<'a> Decomp<'a> {
                 out
             }
             Expr::Add(a, b) | Expr::Sub(a, b) => self.jumpTableIndex(a, seen, depth + 1).or_else(|| self.jumpTableIndex(b, seen, depth + 1)),
-            Expr::Zx(a) | Expr::Sx(a) => self.jumpTableIndex(a, seen, depth + 1),
+            Expr::Zx(a) | Expr::Sx(a) | Expr::Trunc(_, a) => self.jumpTableIndex(a, seen, depth + 1),
             Expr::Deref(inner, 4) => {
                 if let Expr::Add(a, b) = inner.as_ref() {
                     if let Some(x) = Decomp::scaleIndex(a, 4) { return Some(x); }
@@ -1870,7 +2152,7 @@ impl<'a> Decomp<'a> {
             }
             Expr::Mul(a, b) | Expr::Shl(a, b) => !matches!((a.as_ref(), b.as_ref()), (Expr::Const(_), Expr::Const(_))),
             Expr::Add(a, b) | Expr::Sub(a, b) => self.hasIndexedTarget(a, seen, depth + 1) || self.hasIndexedTarget(b, seen, depth + 1),
-            Expr::Deref(a, _) | Expr::Zx(a) | Expr::Sx(a) => self.hasIndexedTarget(a, seen, depth + 1),
+            Expr::Deref(a, _) | Expr::Zx(a) | Expr::Sx(a) | Expr::Trunc(_, a) => self.hasIndexedTarget(a, seen, depth + 1),
             _ => false,
         }
     }
@@ -1906,15 +2188,20 @@ impl<'a> Decomp<'a> {
             self.push(Stmt::Opaque(format!("/* unsupported instruction: {} */", detail)));
             return Term::Stop;
         }
-        let name = target.as_ref().map(|e| self.indirectName(e));
+        if let Some(target) = target {
+            let args = self.callArgs(None, Some(&target));
+            let vname = match &target { Expr::Deref(inner, _) => self.vtableTarget(inner), _ => None };
 
-        if let Some(name) = name {
-            let args = self.callArgs(None, target.as_ref());
-
-            if self.f.frame.returnsValue {
-                self.push(Stmt::Return(Some(Expr::Call(name, args))));
+            if let Some(name) = vname {
+                if self.f.frame.returnsValue {
+                    self.push(Stmt::Return(Some(Expr::Call(name, args))));
+                } else {
+                    self.push(Stmt::Call(name, args));
+                }
+            } else if self.f.frame.returnsValue {
+                self.push(Stmt::Return(Some(Expr::CallIndirect(Box::new(target), args))));
             } else {
-                self.push(Stmt::Call(name, args));
+                self.push(Stmt::CallIndirect(Box::new(target), args));
             }
         }
 
@@ -1922,32 +2209,67 @@ impl<'a> Decomp<'a> {
     }
 
     fn doRet(&mut self) {
+        if self.fpReturnWidth > 0 {
+            let r = self.fpReturnReg.clone().unwrap_or_else(|| if self.arch == "arm64" { "v0".into() } else { "xmm0".into() });
+            let e = self.readReg(&r);
+            let cr = self.canon(&r);
+            let untracked = match &e {
+                Expr::Reg(n) => self.canon(n) == cr,
+                _ => false,
+            };
+            if !untracked {
+                let e = self.materialize(e);
+                self.push(Stmt::Return(Some(e)));
+                return;
+            }
+        }
         if self.f.frame.returnsValue {
             let r = self.retReg();
             let e = self.readReg(&r);
-            let e = self.materialize(e);
-            self.push(Stmt::Return(Some(e)));
-        } else {
-            self.push(Stmt::Return(None));
+            let cr = self.canon(&r);
+            let untracked = match &e {
+                Expr::Reg(n) => self.canon(n) == cr,
+                Expr::Trunc(_, inner) => matches!(inner.as_ref(), Expr::Reg(n) if self.canon(n) == cr),
+                _ => false,
+            };
+            if !untracked {
+                let e = self.materialize(e);
+                self.push(Stmt::Return(Some(e)));
+                return;
+            }
+        }
+        self.push(Stmt::Return(None));
+    }
+
+    fn flagFallback(c: Cond) -> Expr {
+        let suffix = crate::arch::Cond::armSuffix(c);
+        let clean: String = suffix.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' }).collect();
+        Expr::Reg(format!("flag_{}", clean))
+    }
+
+    fn flagEquation(c: Cond, lhs: Expr, rhs: Expr) -> Option<Expr> {
+        match c {
+            Cond::Eq => Some(Expr::Cmp("==", Box::new(lhs), Box::new(rhs))),
+            Cond::Ne => Some(Expr::Cmp("!=", Box::new(lhs), Box::new(rhs))),
+            _ => None,
         }
     }
 
-    fn condOp(c: Cond) -> (&'static str, bool) {
+    fn flagSignedCompare(c: Cond, a: Expr, b: Expr) -> Option<Expr> {
+        let op = match c { Cond::Lt => "<", Cond::Le => "<=", Cond::Gt => ">", Cond::Ge => ">=", _ => return None };
+        Some(Expr::Cmp(op, Box::new(a), Box::new(b)))
+    }
+
+    fn flagUnsignedCompare(c: Cond, a: Expr, b: Expr) -> Option<Expr> {
+        let op = match c { Cond::B => "u<", Cond::Be => "u<=", Cond::A => "u>", Cond::Ae => "u>=", _ => return None };
+        Some(Expr::Cmp(op, Box::new(a), Box::new(b)))
+    }
+
+    fn flagSignTest(&self, c: Cond, res: Expr) -> Option<Expr> {
         match c {
-            Cond::Eq => ("==", false),
-            Cond::Ne => ("!=", false),
-            Cond::Lt => ("<", false),
-            Cond::Le => ("<=", false),
-            Cond::Gt => (">", false),
-            Cond::Ge => (">=", false),
-            Cond::B => ("u<", false),
-            Cond::Be => ("u<=", false),
-            Cond::A => ("u>", false),
-            Cond::Ae => ("u>=", false),
-            Cond::S => ("<", true),
-            Cond::Ns => (">=", true),
-            Cond::Cxz => ("==", true),
-            _ => ("?", true),
+            Cond::S => Some(Expr::Cmp("<", Box::new(res), Box::new(Expr::Const(0)))),
+            Cond::Ns => Some(Expr::Cmp(">=", Box::new(res), Box::new(Expr::Const(0)))),
+            _ => None,
         }
     }
 
@@ -1968,37 +2290,116 @@ impl<'a> Decomp<'a> {
                     return Expr::Cmp(op, Box::new(masked), Box::new(Expr::Const(0)));
                 }
             }
+            "jecxz" | "jrcxz" => {
+                let r = if insn.mnemonic == "jecxz" { "ecx" } else { "rcx" };
+                return Expr::Cmp("==", Box::new(self.readReg(r)), Box::new(Expr::Const(0)));
+            }
             _ => {}
         }
 
         let Some(c) = insn.cond else {
-            return Expr::Reg("flags".into());
+            return Expr::Reg("flag_unknown".into());
         };
 
         if c == Cond::Al {
             return Expr::Const(1);
         }
 
-        let (op, unary) = Decomp::condOp(c);
+        let Some(kind) = self.st.lastFlag else {
+            return Decomp::flagFallback(c);
+        };
+        let Some((x, y, _isTest)) = self.st.lastCmp.clone() else {
+            return Decomp::flagFallback(c);
+        };
+        let w = if self.st.lastCmpWidth == 0 { self.ptr as u8 } else { self.st.lastCmpWidth };
 
-        if op == "?" {
-            return Expr::Reg(format!("flags.{}", crate::arch::Cond::armSuffix(c)));
+        match kind {
+            FlagKind::Cmp | FlagKind::Test => {
+                let masked = if kind == FlagKind::Test { Decomp::mkAnd(x.clone(), y.clone()) } else { x.clone() };
+                let cmp_rhs = if kind == FlagKind::Test { Expr::Const(0) } else { y.clone() };
+                if let Some(e) = Decomp::flagEquation(c, masked.clone(), cmp_rhs) {
+                    return e;
+                }
+                let res = if kind == FlagKind::Test {
+                    masked
+                } else {
+                    self.wrapForWidth(Decomp::mkSub(x.clone(), y.clone()), w)
+                };
+                if let Some(e) = self.flagSignTest(c, res.clone()) {
+                    return e;
+                }
+                if kind == FlagKind::Cmp {
+                    if c == Cond::S || c == Cond::Ns { return Decomp::flagFallback(c); }
+                    if let Some(e) = Decomp::flagSignedCompare(c, x.clone(), y.clone()) { return e; }
+                    if let Some(e) = Decomp::flagUnsignedCompare(c, x.clone(), y.clone()) { return e; }
+                } else {
+                    match c {
+                        Cond::Lt => return Expr::Cmp("<", Box::new(res), Box::new(Expr::Const(0))),
+                        Cond::Le => return Expr::Cmp("<=", Box::new(res), Box::new(Expr::Const(0))),
+                        Cond::Gt => return Expr::Cmp(">", Box::new(res), Box::new(Expr::Const(0))),
+                        Cond::Ge => return Expr::Cmp(">=", Box::new(res), Box::new(Expr::Const(0))),
+                        Cond::A => return Expr::Cmp("!=", Box::new(res), Box::new(Expr::Const(0))),
+                        Cond::Be => return Expr::Cmp("==", Box::new(res), Box::new(Expr::Const(0))),
+                        Cond::Ae => return Expr::Const(1),
+                        Cond::B => return Expr::Const(0),
+                        _ => {}
+                    }
+                }
+            }
+            FlagKind::Sub => {
+                if let Some(e) = Decomp::flagEquation(c, x.clone(), y.clone()) {
+                    return e;
+                }
+                let res = self.wrapForWidth(Decomp::mkSub(x.clone(), y.clone()), w);
+                if let Some(e) = self.flagSignTest(c, res) {
+                    return e;
+                }
+                if let Some(e) = Decomp::flagSignedCompare(c, x.clone(), y.clone()) { return e; }
+                if let Some(e) = Decomp::flagUnsignedCompare(c, x.clone(), y.clone()) { return e; }
+            }
+            FlagKind::Add => {
+                let res = x;
+                let lhs = y;
+                if let Some(e) = Decomp::flagEquation(c, res.clone(), Expr::Const(0)) { return e; }
+                if let Some(e) = self.flagSignTest(c, res.clone()) { return e; }
+                if let Some(e) = Decomp::flagUnsignedCompare(c, res, lhs) { return e; }
+            }
+            FlagKind::Logic => {
+                let res = x;
+                if let Some(e) = Decomp::flagEquation(c, res.clone(), Expr::Const(0)) { return e; }
+                if let Some(e) = self.flagSignTest(c, res.clone()) { return e; }
+                match c {
+                    Cond::Lt => return Expr::Cmp("<", Box::new(res), Box::new(Expr::Const(0))),
+                    Cond::Le => return Expr::Cmp("<=", Box::new(res), Box::new(Expr::Const(0))),
+                    Cond::Gt => return Expr::Cmp(">", Box::new(res), Box::new(Expr::Const(0))),
+                    Cond::Ge => return Expr::Cmp(">=", Box::new(res), Box::new(Expr::Const(0))),
+                    Cond::A => return Expr::Cmp("!=", Box::new(res), Box::new(Expr::Const(0))),
+                    Cond::Be => return Expr::Cmp("==", Box::new(res), Box::new(Expr::Const(0))),
+                    Cond::Ae => return Expr::Const(1),
+                    Cond::B => return Expr::Const(0),
+                    _ => {}
+                }
+            }
+            FlagKind::IncDec => {
+                let res = x;
+                if let Some(e) = Decomp::flagEquation(c, res.clone(), Expr::Const(0)) { return e; }
+                if let Some(e) = self.flagSignTest(c, res) { return e; }
+            }
+            FlagKind::FpCmp => {
+                if let Some(e) = Decomp::flagEquation(c, x.clone(), y.clone()) { return e; }
+                let op = match c {
+                    Cond::Lt | Cond::B => "<",
+                    Cond::Le | Cond::Be => "<=",
+                    Cond::Gt | Cond::A => ">",
+                    Cond::Ge | Cond::Ae => ">=",
+                    _ => return Decomp::flagFallback(c),
+                };
+                return Expr::Cmp(op, Box::new(x), Box::new(y));
+            }
+            FlagKind::Other => {}
         }
 
-        if let Some((a, b, isTest)) = self.st.lastCmp.clone() {
-            if unary {
-                return Expr::Cmp(op, Box::new(a), Box::new(Expr::Const(0)));
-            }
-
-            if isTest {
-                let masked = Decomp::mkAnd(a, b);
-                return Expr::Cmp(op, Box::new(masked), Box::new(Expr::Const(0)));
-            }
-
-            return Expr::Cmp(op, Box::new(a), Box::new(b));
-        }
-
-        Expr::Reg(format!("flags.{}", crate::arch::Cond::armSuffix(c)))
+        Decomp::flagFallback(c)
     }
 
     fn negate(e: &Expr) -> Expr {
@@ -2036,7 +2437,12 @@ impl<'a> Decomp<'a> {
         let a = self.evalOperand(&insn.ops[0]);
         let b = self.evalOperand(&insn.ops[1]);
         let isTest = insn.op == Op::Test;
+        let mut w = self.operandWidth(&insn.ops[0]);
+        if w == 0 { w = self.operandWidth(&insn.ops[1]); }
+        if w == 0 || w > 8 { w = self.ptr as u8; }
         self.st.lastCmp = Some((a, b, isTest));
+        self.st.lastFlag = Some(if isTest { FlagKind::Test } else { FlagKind::Cmp });
+        self.st.lastCmpWidth = w;
         self.lastCmpAddr = Some(self.curAddr);
     }
 
@@ -2048,24 +2454,49 @@ impl<'a> Decomp<'a> {
         }
     }
 
+    fn evalFpOperand(&mut self, op: &Operand) -> Expr {
+        match op {
+            Operand::Mem(m) => Expr::FpMem(Box::new(self.memRead(m))),
+            _ => self.evalOperand(op),
+        }
+    }
+
     fn emitStore(&mut self, mem: &MemRef, val: Expr) {
+        self.emitStoreEx(mem, val, false);
+    }
+
+    fn emitStoreFp(&mut self, mem: &MemRef, val: Expr) {
+        self.emitStoreEx(mem, val, true);
+    }
+
+    fn emitStoreEx(&mut self, mem: &MemRef, val: Expr, fpMem: bool) {
+        let place = self.memPlace(mem);
+        let outgoing = self.isOutgoingStackStore(mem);
         if let Expr::Reg(r) = &val {
             let c = self.canon(r);
 
             if self.isSavedOnly(&c) && c != "xzr" {
-                return;
+                if let Place::Coord(coord) = &place {
+                    if self.f.frame.savedSlots.contains(coord) {
+                        return;
+                    }
+                }
             }
         }
 
         let val = self.materialize(val);
 
-        match self.memPlace(mem) {
+        match place {
             Place::Coord(c) => {
+                if outgoing && c < self.argBase && !self.isArgCoord(c) {
+                    self.st.outSlots.insert(c, val.clone());
+                } else {
+                    self.st.outSlots.remove(&c);
+                }
                 if self.isArgCoord(c) {
                     let name = self.stackArgName(c);
                     self.push(Stmt::Assign(LVal::Named(name), val));
                 } else if c >= 0 && c < self.argBase && self.argBase > 0 && (self.arch == "x86-64" || self.arch == "x86") {
-                    // home space / saved frame slots
                 } else {
                     self.push(Stmt::Assign(LVal::Frame(c), val));
                 }
@@ -2074,16 +2505,42 @@ impl<'a> Decomp<'a> {
                 self.push(Stmt::Assign(LVal::Global(a), val));
             }
             Place::Expr(e) => {
+                let e = if fpMem { Expr::FpMem(Box::new(e)) } else { e };
                 let e = self.materialize(e);
                 self.push(Stmt::Assign(LVal::Mem(e, mem.size), val));
             }
         }
     }
 
+    fn isOutgoingStackStore(&self, mem: &MemRef) -> bool {
+        if !self.st.stackKnown || mem.index.is_some() || mem.disp < 0 {
+            return false;
+        }
+        let Some(base) = &mem.base else { return false; };
+        self.canon(base) == self.spReg
+    }
+
     fn assignDst(&mut self, dst: &Operand, val: Expr) {
+        let w = self.operandWidth(dst);
+        self.assignDstW(dst, val, w);
+    }
+
+    fn assignFpDst(&mut self, dst: &Operand, val: Expr) {
         match dst {
-            Operand::Reg(r) => self.setReg(r, val),
-            Operand::Mem(m) => self.emitStore(m, val),
+            Operand::Reg(r) => self.setRegW(r, val, 0),
+            Operand::Mem(m) => self.emitStoreFp(m, val),
+            _ => {}
+        }
+    }
+
+    fn assignDstW(&mut self, dst: &Operand, val: Expr, width: u8) {
+        match dst {
+            Operand::Reg(r) => self.setRegW(r, val, width),
+            Operand::Mem(m) => {
+                let w = if width != 0 { width } else { m.size };
+                let v = self.wrapForWidth(val, w);
+                self.emitStore(m, v);
+            }
             _ => {}
         }
     }
@@ -2147,9 +2604,6 @@ impl<'a> Decomp<'a> {
                     let baseFp = noIndex && mem.base.as_ref().map(|b| self.isFp(&self.canon(b))).unwrap_or(false);
 
                     if self.isFpReg(&c) {
-                        // lea rbp, ... : the frame-pointer delta is usable only for a
-                        // plain stack/frame pointer plus constant. Any other form makes
-                        // rbp a general register again.
                         if baseSp && self.st.stackKnown {
                             self.st.fpDelta = Some(self.st.spDelta.wrapping_add(mem.disp));
                             self.st.regs.remove(&c);
@@ -2161,8 +2615,6 @@ impl<'a> Decomp<'a> {
                             self.setReg(d, e);
                         }
                     } else if self.isSp(&c) {
-                        // lea rsp,[rsp+d] and lea rsp,[rbp+d] keep a known delta;
-                        // indexed or register-based forms make rsp unknown.
                         if baseSp && self.st.stackKnown {
                             self.st.spDelta = self.st.spDelta.wrapping_add(mem.disp);
                         } else if baseFp {
@@ -2188,7 +2640,9 @@ impl<'a> Decomp<'a> {
             Op::Movsx | Op::Movzx => {
                 if let (Some(d), Some(s)) = (insn.ops.get(0), insn.ops.get(1)) {
                     let e = self.evalOperand(s);
-                    let ne = if insn.op == Op::Movsx { Decomp::mkSx(e) } else { Decomp::mkZx(e) };
+                    let sw = self.operandWidth(s);
+                    let sw = if sw == 0 { self.ptr as u8 } else { sw };
+                    let ne = if insn.op == Op::Movsx { Decomp::mkSx(e, sw) } else { Decomp::mkZx(e, sw) };
                     self.assignDst(d, ne);
                 }
                 None
@@ -2218,17 +2672,7 @@ impl<'a> Decomp<'a> {
                 None
             }
             Op::Div => {
-                if arch == "x86-64" || arch == "x86" {
-                    let rax = self.canon("rax");
-                    let rdx = self.canon("rdx");
-                    self.st.regs.remove(&rax);
-                    self.st.regs.remove(&rdx);
-                } else {
-                    if let Some(Operand::Reg(r)) = insn.ops.first() {
-                        let c = self.canon(r);
-                        self.st.regs.remove(&c);
-                    }
-                }
+                self.doDiv(insn);
                 None
             }
             Op::Adc | Op::Sbb => {
@@ -2304,15 +2748,10 @@ impl<'a> Decomp<'a> {
                     self.setReg(b, v);
                 }
             } else {
-                if !self.isSavedOnly(&ca) && !ca.starts_with('d') && !ca.starts_with('s') && !ca.starts_with('q') {
-                    let v = self.readReg(a);
-                    self.emitStore(mem, v);
-                }
-
-                if !self.isSavedOnly(&cb) && !cb.starts_with('d') && !cb.starts_with('s') && !cb.starts_with('q') {
-                    let v = self.readReg(b);
-                    self.emitStore(&mem2, v);
-                }
+                let v = self.readReg(a);
+                self.emitStore(mem, v);
+                let v2 = self.readReg(b);
+                self.emitStore(&mem2, v2);
             }
         }
     }
@@ -2323,10 +2762,9 @@ impl<'a> Decomp<'a> {
         match (ops.get(0), ops.get(1)) {
             (Some(Operand::Reg(d)), Some(src)) => {
                 let c = self.canon(d);
+                let vectorDst = Self::isVectorRegName(d.trim_start_matches('%'));
 
                 if self.isSp(&c) {
-                    // `mov rsp, rbp` restores a known stack delta; every other
-                    // source overwrites rsp and makes the delta unknown.
                     let kept = match src {
                         Operand::Reg(s) => {
                             let sc = self.canon(s);
@@ -2370,13 +2808,28 @@ impl<'a> Decomp<'a> {
                     }
 
                     if self.st.fpDelta.is_some() {
-                        // rbp is overwritten from a non-stack source: the old
-                        // frame-pointer delta no longer applies.
                         self.st.fpDelta = None;
                     }
                 }
 
-                let e = self.evalOperand(src);
+                let m = insn.mnemonic.as_str();
+                let src_vec = matches!(src, Operand::Reg(r) if Self::isVectorRegName(r.trim_start_matches('%')));
+                let src_gpr = matches!(src, Operand::Reg(r) if !Self::isVectorRegName(r.trim_start_matches('%')));
+                let xfer = match m {
+                    "movd" | "vmovd" => Some("movd"),
+                    "movq" | "vmovq" => Some("movq"),
+                    _ => None,
+                };
+                let e = if vectorDst {
+                    let inner = match src {
+                        Operand::Mem(mem) => Expr::FpMem(Box::new(self.memRead(mem))),
+                        _ => self.evalOperand(src),
+                    };
+                    if src_gpr { if let Some(name) = xfer { Expr::Call(name.into(), vec![inner]) } else { inner } } else { inner }
+                } else {
+                    let inner = self.evalOperand(src);
+                    if src_vec { if let Some(name) = xfer { Expr::Call(name.into(), vec![inner]) } else { inner } } else { inner }
+                };
 
                 if matches!(c.as_str(), "xzr" | "x29" | "x30" | "lr" | "pc") {
                     self.st.regs.remove(&c);
@@ -2388,7 +2841,12 @@ impl<'a> Decomp<'a> {
             }
             (Some(Operand::Mem(mem)), Some(src)) => {
                 let v = self.evalOperand(src);
-                self.emitStore(mem, v);
+                let fpStore = matches!(src, Operand::Reg(r) if Self::isVectorRegName(r.trim_start_matches('%')));
+                if fpStore {
+                    self.emitStoreFp(mem, v);
+                } else {
+                    self.emitStore(mem, v);
+                }
                 None
             }
             (Some(Operand::Reg(_)), None) => None,
@@ -2404,7 +2862,6 @@ impl<'a> Decomp<'a> {
             return None;
         }
 
-        // x86 shift with single operand: shift by 1
         if matches!(op, Op::Shl | Op::Shr | Op::Sar | Op::Rol | Op::Ror) && ops.len() == 1 {
             let dst = &ops[0];
             let old = match dst {
@@ -2417,11 +2874,14 @@ impl<'a> Decomp<'a> {
             return None;
         }
 
+        if matches!(op, Op::Mul | Op::Imul) && ops.len() == 1 {
+            return self.doMulOne(insn);
+        }
+
         if ops.len() < 2 {
             return None;
         }
 
-        // sp / fp adjustments
         if let Operand::Reg(d) = &ops[0] {
             let dc = self.canon(d);
 
@@ -2448,8 +2908,6 @@ impl<'a> Decomp<'a> {
                         (Op::Add, Some(v)) => self.st.spDelta = self.st.spDelta.wrapping_add(v),
                         (Op::Sub, Some(v)) => self.st.spDelta = self.st.spDelta.wrapping_sub(v),
                         _ => {
-                            // Dynamic allocation (`sub rsp, rax`), stack realignment
-                            // (`and rsp, -16`) or another unmodelled adjustment.
                             self.st.stackKnown = false;
                             self.st.spDelta = 0;
                         }
@@ -2519,21 +2977,39 @@ impl<'a> Decomp<'a> {
             (old, self.evalOperand(&ops[1]))
         };
 
-        let subPair = if op == Op::Sub { Some((a.clone(), b.clone())) } else { None };
+        let mut dst_w = self.operandWidth(&ops[0]);
+        if dst_w == 0 { dst_w = self.operandWidth(&ops[1]); }
+        if dst_w == 0 || dst_w > 8 { dst_w = self.ptr as u8; }
+
+        let b = match (op, &b) {
+            (Op::Add | Op::Sub, Expr::Const(v)) if dst_w > 0 && dst_w < 8 && (*v & (1u64 << (dst_w as u32 * 8 - 1))) != 0 => {
+                let bits = dst_w as u32 * 8;
+                let sv = ((*v << (64 - bits)) as i64) >> (64 - bits);
+                Expr::Const(sv as u64)
+            }
+            _ => b,
+        };
+        let a_for_flags = a.clone();
+        let b_for_flags = b.clone();
         let res = match op {
-            Op::Add => Decomp::mkAdd(a, b),
-            Op::Sub => Decomp::mkSub(a, b),
-            Op::And => Decomp::mkAnd(a, b),
-            Op::Or => Decomp::mkOr(a, b),
-            Op::Xor => Decomp::mkXor(a, b),
+            Op::Add => Decomp::mkAdd(a, b.clone()),
+            Op::Sub => Decomp::mkSub(a, b.clone()),
+            Op::And | Op::Or | Op::Xor => {
+                let r = match op {
+                    Op::And => Decomp::mkAnd(a, b),
+                    Op::Or => Decomp::mkOr(a, b),
+                    _ => Decomp::mkXor(a, b),
+                };
+                r
+            }
             Op::Mul | Op::Imul => Decomp::mkMul(a, b),
             Op::Shl | Op::Shr | Op::Sar | Op::Rol | Op::Ror => self.applyShift(op, a, b),
             _ => return None,
         };
+        let resWrapped = self.wrapForWidth(res.clone(), dst_w);
 
         self.assignDst(&ops[0], res.clone());
 
-        // flag effect tracking
         let writesFlags = if self.arch == "x86-64" || self.arch == "x86" {
             !matches!(op, Op::Rol | Op::Ror)
         } else {
@@ -2541,12 +3017,111 @@ impl<'a> Decomp<'a> {
         };
 
         if writesFlags {
-            let (ca, cb) = subPair.unwrap_or((res.clone(), Expr::Const(0)));
-            self.st.lastCmp = Some((ca, cb, false));
+            let (pair, kind) = match op {
+                Op::Add => ((resWrapped, a_for_flags, false), FlagKind::Add),
+                Op::Sub => ((a_for_flags, b_for_flags, false), FlagKind::Sub),
+                Op::And | Op::Or | Op::Xor => ((resWrapped, Expr::Const(0), false), FlagKind::Logic),
+                Op::Shl | Op::Shr | Op::Sar => ((resWrapped, Expr::Const(0), false), FlagKind::Logic),
+                _ => ((resWrapped, Expr::Const(0), false), FlagKind::Other),
+            };
+            self.st.lastCmp = Some(pair);
+            self.st.lastFlag = Some(kind);
+            self.st.lastCmpWidth = dst_w;
             self.lastCmpAddr = Some(self.curAddr);
         }
 
         Some(res)
+    }
+
+    fn doMulOne(&mut self, insn: &Insn) -> Option<Expr> {
+        let dst = insn.ops.first()?;
+        let mut w = self.operandWidth(dst);
+        if w == 0 || w > 8 { w = self.ptr as u8; }
+        let src = match dst {
+            Operand::Mem(m) => self.memRead(m),
+            _ => self.evalOperand(dst),
+        };
+        let low = self.readReg(&Decomp::subregName("rax", w));
+        let prod = Decomp::mkMul(low.clone(), src.clone());
+        let signed = insn.op == Op::Imul;
+        let hi_name = if signed { "mulhi_s" } else { "mulhi_u" };
+        let hi = Expr::Call(format!("{}{}", hi_name, w as u32 * 8), vec![low, src]);
+        self.setRegW("rax", prod, w);
+        self.setRegW("rdx", hi, w);
+        self.st.lastCmp = None;
+        self.st.lastFlag = None;
+        self.lastCmpAddr = None;
+        None
+    }
+
+    fn subregName(base: &str, w: u8) -> String {
+        match base {
+            "rax" => match w { 1 => "al".into(), 2 => "ax".into(), 4 => "eax".into(), _ => "rax".into() },
+            "rdx" => match w { 1 => "dl".into(), 2 => "dx".into(), 4 => "edx".into(), _ => "rdx".into() },
+            "rcx" => match w { 1 => "cl".into(), 2 => "cx".into(), 4 => "ecx".into(), _ => "rcx".into() },
+            "rbx" => match w { 1 => "bl".into(), 2 => "bx".into(), 4 => "ebx".into(), _ => "rbx".into() },
+            "rsi" => match w { 1 => "sil".into(), 2 => "si".into(), 4 => "esi".into(), _ => "rsi".into() },
+            "rdi" => match w { 1 => "dil".into(), 2 => "di".into(), 4 => "edi".into(), _ => "rdi".into() },
+            s if s.len() >= 2 && s.starts_with('r') && s[1..].chars().all(|c| c.is_ascii_digit()) => {
+                let suf = if w == 1 { "b" } else if w == 2 { "w" } else if w == 4 { "d" } else { "" };
+                format!("{}{}", s, suf)
+            }
+            _ => base.to_string(),
+        }
+    }
+
+    fn doDiv(&mut self, insn: &Insn) -> Option<Expr> {
+        let m = insn.mnemonic.as_str();
+        let signed = m.starts_with('i') || m.starts_with("sdiv");
+
+        if self.arch == "x86-64" || self.arch == "x86" {
+            let op = insn.ops.first()?;
+            let mut w = self.operandWidth(op);
+            if w == 0 || w > 8 { w = self.ptr as u8; }
+            let divisor = match op {
+                Operand::Mem(mem) => self.memRead(mem),
+                other => self.evalOperand(other),
+            };
+            let low = self.readReg(&Decomp::subregName("rax", w));
+            let high_name = if w == 1 { "ah".to_string() } else { Decomp::subregName("rdx", w) };
+            let high = self.readReg(&high_name);
+            let dividend = if signed || matches!(&high, Expr::Const(0)) {
+                low
+            } else if w < 8 {
+                Decomp::mkOr(Decomp::mkShift(Expr::Shl, high, Expr::Const(w as u64 * 8)), low)
+            } else {
+                low
+            };
+            let q = Expr::Div(signed, Box::new(dividend.clone()), Box::new(divisor.clone()));
+            let r = Expr::Mod(signed, Box::new(dividend), Box::new(divisor));
+            if w == 1 {
+                let old = self.st.regs.get("rax").cloned().unwrap_or_else(|| Expr::Reg("rax".into()));
+                let cleared = Decomp::mkAnd(old, Expr::Const(!0xffffu64));
+                let qb = Decomp::mkTrunc(1, q);
+                let rb = Decomp::mkShift(Expr::Shl, Decomp::mkTrunc(1, r), Expr::Const(8));
+                let merged = Decomp::mkOr(Decomp::mkOr(cleared, qb), rb);
+                self.st.clobbered.insert("rax".into());
+                self.st.regs.insert("rax".into(), merged);
+            } else {
+                self.setRegW("rax", q, w);
+                self.setRegW("rdx", r, w);
+            }
+            self.st.lastCmp = None;
+            self.st.lastFlag = None;
+            self.lastCmpAddr = None;
+            return None;
+        }
+
+        if insn.ops.len() >= 3 {
+            let a = self.evalOperand(&insn.ops[1]);
+            let b = self.evalOperand(&insn.ops[2]);
+            let res = Expr::Div(signed, Box::new(a), Box::new(b));
+            self.assignDst(&insn.ops[0], res);
+            self.st.lastCmp = None;
+            self.st.lastFlag = None;
+            self.lastCmpAddr = None;
+        }
+        None
     }
 
     fn applyShift(&self, op: Op, a: Expr, b: Expr) -> Expr {
@@ -2575,19 +3150,26 @@ impl<'a> Decomp<'a> {
             Op::Inc => Decomp::mkAdd(old, Expr::Const(1)),
             Op::Dec => Decomp::mkSub(old, Expr::Const(1)),
             Op::Neg => Expr::Neg(Box::new(old)),
-            Op::Not => Expr::Not(Box::new(old)),
+            Op::Not => Expr::BitNot(Box::new(old)),
             _ => return None,
         };
+        let mut dst_w = self.operandWidth(dst);
+        if dst_w == 0 || dst_w > 8 { dst_w = self.ptr as u8; }
+        let resWrapped = self.wrapForWidth(res.clone(), dst_w);
         self.assignDst(dst, res.clone());
 
-        let writesFlags = if self.arch == "x86-64" || self.arch == "x86" {
+        let writesFlags = if insn.op == Op::Not {
+            false
+        } else if self.arch == "x86-64" || self.arch == "x86" {
             true
         } else {
             insn.mnemonic.ends_with('s')
         };
 
         if writesFlags {
-            self.st.lastCmp = Some((res.clone(), Expr::Const(0), false));
+            self.st.lastCmp = Some((resWrapped, Expr::Const(0), false));
+            self.st.lastFlag = Some(if matches!(insn.op, Op::Inc | Op::Dec) { FlagKind::IncDec } else { FlagKind::Logic });
+            self.st.lastCmpWidth = dst_w;
             self.lastCmpAddr = Some(self.curAddr);
         }
 
@@ -2625,7 +3207,6 @@ impl<'a> Decomp<'a> {
 
             if self.isSavedOnly(&c) || self.isSp(&c) {
                 if self.isFpReg(&c) {
-                    // Popped rbp holds the caller's value again.
                     self.st.fpDelta = None;
                 }
 
@@ -2690,8 +3271,6 @@ impl<'a> Decomp<'a> {
             return;
         }
 
-        // Exchanging rsp/rbp overwrites the stack/frame pointer with a general
-        // value: the tracked deltas no longer apply.
         for op in &insn.ops {
             if let Operand::Reg(r) = op {
                 let c = self.canon(r);
@@ -2738,10 +3317,17 @@ impl<'a> Decomp<'a> {
             return None;
         }
 
+        if m.starts_with('v') && !m.starts_with("vex") && insn.ops.iter().any(|o| matches!(o, Operand::Reg(r) if Self::isVectorRegName(r))) {
+            self.doSimd(insn);
+            return None;
+        }
+
         if m == "uxtb" || m == "uxth" || m == "uxtw" {
             if let (Some(Operand::Reg(d)), Some(Operand::Reg(s))) = (insn.ops.get(0), insn.ops.get(1)) {
                 let e = self.readReg(s);
-                self.setReg(d, Decomp::mkZx(e));
+                let w = match m { "uxtb" => 1, "uxth" => 2, _ => 4 };
+                let e = Decomp::mkZx(e, w);
+                self.setReg(d, e);
             }
 
             return None;
@@ -2750,7 +3336,9 @@ impl<'a> Decomp<'a> {
         if m == "sxtb" || m == "sxth" || m == "sxtw" {
             if let (Some(Operand::Reg(d)), Some(Operand::Reg(s))) = (insn.ops.get(0), insn.ops.get(1)) {
                 let e = self.readReg(s);
-                self.setReg(d, Decomp::mkSx(e));
+                let w = match m { "sxtb" => 1, "sxth" => 2, _ => 4 };
+                let e = Decomp::mkSx(e, w);
+                self.setReg(d, e);
             }
 
             return None;
@@ -2763,7 +3351,7 @@ impl<'a> Decomp<'a> {
                 let eb = self.evalOperand(falseOp);
                 let whenFalse = match m {
                     "csinc" => Decomp::mkAdd(eb, Expr::Const(1)),
-                    "csinv" => Expr::Not(Box::new(eb)),
+                    "csinv" => Expr::BitNot(Box::new(eb)),
                     "csneg" => Expr::Neg(Box::new(eb)),
                     _ => eb,
                 };
@@ -2779,7 +3367,7 @@ impl<'a> Decomp<'a> {
                 let ea = self.readReg(s);
                 let whenFalse = match m {
                     "cinc" => Decomp::mkAdd(ea.clone(), Expr::Const(1)),
-                    "cinv" => Expr::Not(Box::new(ea.clone())),
+                    "cinv" => Expr::BitNot(Box::new(ea.clone())),
                     _ => Expr::Neg(Box::new(ea.clone())),
                 };
                 self.setReg(d, Decomp::mkCond(cond, ea, whenFalse));
@@ -2839,6 +3427,35 @@ impl<'a> Decomp<'a> {
 
     fn regWidth(name: &str) -> u8 {
         let n = name.trim_start_matches('%');
+        if n.starts_with("xmm") || n.starts_with("q") || n.starts_with("v") && n[1..].chars().all(|c| c.is_ascii_digit()) {
+            if n.starts_with("xmm") || n.starts_with('q') || n.starts_with('v') { return 16; }
+        }
+        if n.starts_with("ymm") || n.starts_with("zmm") {
+            return if n.starts_with("ymm") { 32 } else { 64 };
+        }
+        if n.starts_with("st") || n.starts_with("mm") {
+            return 8;
+        }
+        if let Some(rest) = n.strip_prefix('w') {
+            if rest.chars().all(|c| c.is_ascii_digit()) {
+                return 4;
+            }
+        }
+        if let Some(rest) = n.strip_prefix('x') {
+            if rest.chars().all(|c| c.is_ascii_digit()) {
+                return 8;
+            }
+        }
+        if let Some(rest) = n.strip_prefix('s') {
+            if rest.chars().all(|c| c.is_ascii_digit()) {
+                return 4;
+            }
+        }
+        if let Some(rest) = n.strip_prefix('d') {
+            if rest.chars().all(|c| c.is_ascii_digit()) {
+                return 8;
+            }
+        }
         match n {
             "al" | "bl" | "cl" | "dl" | "ah" | "ch" | "dh" | "bh" | "sil" | "dil" | "bpl" | "spl" => 1,
             "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" | "sp" => 2,
@@ -2850,14 +3467,25 @@ impl<'a> Decomp<'a> {
         }
     }
 
+    fn simdBase(m: &str) -> &str {
+        if let Some(rest) = m.strip_prefix('v') {
+            if rest.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
+                return rest;
+            }
+        }
+        m
+    }
+
     fn doSimd(&mut self, insn: &Insn) {
         let m = insn.mnemonic.as_str();
 
         if Decomp::simdCompare(m) {
             if insn.ops.len() >= 2 {
-                let a = self.evalOperand(&insn.ops[0]);
-                let b = self.evalOperand(&insn.ops[1]);
+                let a = self.evalFpOperand(&insn.ops[0]);
+                let b = self.evalFpOperand(&insn.ops[1]);
                 self.st.lastCmp = Some((a, b, false));
+                self.st.lastFlag = Some(FlagKind::FpCmp);
+                self.st.lastCmpWidth = if m.ends_with("ss") { 4 } else { 8 };
                 self.lastCmpAddr = Some(self.curAddr);
             }
             return;
@@ -2868,27 +3496,107 @@ impl<'a> Decomp<'a> {
         }
 
         if Decomp::simdNoResult(m) {
-            let args: Vec<Expr> = insn.ops.iter().map(|o| self.evalOperand(o)).collect();
+            let args: Vec<Expr> = insn.ops.iter().map(|o| self.evalFpOperand(o)).collect();
             self.st.lastCmp = None;
             self.push(Stmt::Call(m.to_string(), args));
             return;
         }
 
         let isVex = m.starts_with('v');
-        let unary = Decomp::simdUnary(m);
+        let base = Decomp::simdBase(m);
         let dst = &insn.ops[0];
+
+        let fpW = if base.ends_with("ss") { 4u8 } else if base.ends_with("sd") { 8u8 } else { 0 };
+        let binOp = match base {
+            "addss" | "addsd" => Some(FpBinOp::Add),
+            "subss" | "subsd" => Some(FpBinOp::Sub),
+            "mulss" | "mulsd" => Some(FpBinOp::Mul),
+            "divss" | "divsd" => Some(FpBinOp::Div),
+            "minss" | "minsd" => Some(FpBinOp::Min),
+            "maxss" | "maxsd" => Some(FpBinOp::Max),
+            _ => None,
+        };
+        if let Some(op) = binOp {
+            if fpW > 0 && insn.ops.len() >= 2 {
+                let (a, b) = if isVex && insn.ops.len() >= 3 {
+                    (self.evalFpOperand(&insn.ops[1]), self.evalFpOperand(&insn.ops[2]))
+                } else {
+                    (self.evalFpOperand(&insn.ops[0]), self.evalFpOperand(&insn.ops[1]))
+                };
+                self.assignDst(dst, Expr::FpBin(op, fpW, Box::new(a), Box::new(b)));
+                return;
+            }
+        }
+
+        if matches!(base, "sqrtss" | "sqrtsd") && insn.ops.len() >= 2 {
+            let srcOp = if isVex && insn.ops.len() >= 3 { &insn.ops[2] } else { &insn.ops[1] };
+            let src = self.evalFpOperand(srcOp);
+            let w = if base == "sqrtss" { 4 } else { 8 };
+            self.assignDst(dst, Expr::FpUn(FpUnOp::Sqrt, w, Box::new(src)));
+            return;
+        }
+
+        if base == "cvtss2sd" && insn.ops.len() >= 2 {
+            let srcOp = if isVex && insn.ops.len() >= 3 { &insn.ops[2] } else { &insn.ops[1] };
+            let src = self.evalFpOperand(srcOp);
+            self.assignDst(dst, Expr::FpConv(8, Box::new(src)));
+            return;
+        }
+        if base == "cvtsd2ss" && insn.ops.len() >= 2 {
+            let srcOp = if isVex && insn.ops.len() >= 3 { &insn.ops[2] } else { &insn.ops[1] };
+            let src = self.evalFpOperand(srcOp);
+            self.assignDst(dst, Expr::FpConv(4, Box::new(src)));
+            return;
+        }
+        if matches!(base, "cvtsi2ss" | "cvtsi2sd") && insn.ops.len() >= 2 {
+            let srcOp = if isVex && insn.ops.len() >= 3 { &insn.ops[2] } else { &insn.ops[1] };
+            let sw = self.operandWidth(srcOp);
+            let int_w = if sw == 4 { 4 } else { 8 };
+            let fp_w = if base == "cvtsi2ss" { 4 } else { 8 };
+            let src = self.evalOperand(srcOp);
+            self.assignDst(dst, Expr::FpFromInt { fp_w, int_w, signed: true, inner: Box::new(src) });
+            return;
+        }
+        if matches!(base, "movss" | "movsd") && insn.ops.len() >= 2 {
+            let srcOp = if isVex && insn.ops.len() >= 3 { &insn.ops[2] } else { &insn.ops[1] };
+            if matches!(srcOp, Operand::Reg(_)) && matches!(dst, Operand::Reg(_)) {
+                let src = self.evalOperand(srcOp);
+                self.assignDst(dst, src);
+                return;
+            }
+        }
+
+        if matches!(base, "xorps" | "xorpd" | "pxor") && insn.ops.len() >= 2 {
+            let regs: Vec<&str> = insn.ops.iter().filter_map(|o| if let Operand::Reg(r) = o { Some(r.as_str()) } else { None }).collect();
+            let same = if isVex && regs.len() >= 3 { regs[1] == regs[2] } else if regs.len() >= 2 { regs[0] == regs[1] } else { false };
+            if same {
+                let e = match base {
+                    "xorps" => Expr::FpConst(4, 0),
+                    "xorpd" => Expr::FpConst(8, 0),
+                    _ => Expr::Const(0),
+                };
+                self.assignDst(dst, e);
+                return;
+            }
+        }
+
+        let unary = Decomp::simdUnary(m);
         let mut args: Vec<Expr> = Vec::new();
 
         if !isVex && !unary && insn.ops.len() >= 2 {
-            args.push(self.evalOperand(dst));
+            args.push(self.evalFpOperand(dst));
         }
 
         for op in &insn.ops[1..] {
-            args.push(self.evalOperand(op));
+            args.push(self.evalFpOperand(op));
         }
 
         let call = Expr::Call(m.to_string(), args);
-        self.assignDst(dst, call);
+        if matches!(dst, Operand::Mem(_)) {
+            self.assignFpDst(dst, call);
+        } else {
+            self.assignDst(dst, call);
+        }
     }
 
     fn stringOp(&mut self, base: &str, isRep: bool, kind: u8) {
@@ -2975,9 +3683,26 @@ impl<'a> Decomp<'a> {
         let isRep = base != m;
 
         match base {
-            "pextrw" | "vpextrw" | "pmovmskb" | "vpmovmskb" => {
+            "cvttss2si" | "vcvttss2si" | "cvttsd2si" | "vcvttsd2si"
+            | "cvtss2si" | "vcvtss2si" | "cvtsd2si" | "vcvtsd2si" => {
                 if let (Some(d), Some(s)) = (insn.ops.get(0), insn.ops.get(1)) {
                     let src = self.evalOperand(s);
+                    let dst_w = match d { Operand::Reg(r) => Self::regWidth(r), Operand::Mem(m) => m.size, _ => 8 };
+                    let int_w = if dst_w == 4 { 4 } else { 8 };
+                    let trunc = base.contains("cvtt");
+                    self.assignDst(d, Expr::FpToInt { int_w, signed: true, trunc, inner: Box::new(src) });
+                }
+            }
+            "movmskps" | "vmovmskps" | "movmskpd" | "vmovmskpd" => {
+                if let (Some(d), Some(s)) = (insn.ops.get(0), insn.ops.get(1)) {
+                    let src = self.evalFpOperand(s);
+                    let name = if base.ends_with("ps") { "movmskps" } else { "movmskpd" };
+                    self.assignDst(d, Expr::Call(name.to_string(), vec![src]));
+                }
+            }
+            "pextrw" | "vpextrw" | "pmovmskb" | "vpmovmskb" => {
+                if let (Some(d), Some(s)) = (insn.ops.get(0), insn.ops.get(1)) {
+                    let src = self.evalFpOperand(s);
                     let mut args = vec![src];
 
                     if let Some(imm) = insn.ops.get(2) {
@@ -2989,7 +3714,7 @@ impl<'a> Decomp<'a> {
                 }
             }
             "maskmovq" | "maskmovdqu" | "vmaskmovdqu" => {
-                let args: Vec<Expr> = insn.ops.iter().map(|o| self.evalOperand(o)).collect();
+                let args: Vec<Expr> = insn.ops.iter().map(|o| self.evalFpOperand(o)).collect();
                 self.st.lastCmp = None;
                 self.push(Stmt::Call(base.to_string(), args));
             }
@@ -3194,9 +3919,6 @@ impl<'a> Decomp<'a> {
                     let ptr = self.ptr;
                     let lv = (*level as i64) & 0x1f;
                     let fpReg = if self.arch == "x86" { "ebp" } else { "rbp" };
-                    // Level 0 pushes rbp once; level L > 0 pushes rbp, L-1 frame
-                    // links and the new frame pointer (L+1 pushes). rbp always
-                    // points just past the first pushed rbp.
                     let pushes = if lv == 0 { 1 } else { lv + 1 };
 
                     if lv != 0 {
@@ -3209,7 +3931,6 @@ impl<'a> Decomp<'a> {
                         self.st.fpDelta = Some(fp);
                         self.st.spDelta = self.st.spDelta.wrapping_sub(*frame);
                     } else {
-                        // rbp now holds an unknown frame address.
                         self.st.fpDelta = None;
                     }
                     self.st.regs.remove(fpReg);
@@ -3220,12 +3941,10 @@ impl<'a> Decomp<'a> {
             "leave" => {
                 match self.st.fpDelta.take() {
                     Some(fp) => {
-                        // leave = mov rsp, rbp; pop rbp
                         self.st.spDelta = fp.wrapping_add(self.ptr);
                         self.st.stackKnown = true;
                     }
                     None => {
-                        // `leave` sets rsp from rbp, whose delta is unknown.
                         self.st.stackKnown = false;
                         self.st.spDelta = 0;
                     }
@@ -3246,11 +3965,13 @@ impl<'a> Decomp<'a> {
         for i in 0..self.paramNames.len() {
             let iu = i as u32;
             let vt = self.paramTypes.get(&iu).cloned().unwrap_or_default();
-            let register = if i < self.f.frame.paramRegs.len() && (iu < self.nRegParams || self.f.frame.nRegParams > 0) {
-                self.f.frame.paramRegs.get(i).cloned()
-            } else {
-                None
-            };
+            let register = self.paramRegNames.get(&iu).cloned().or_else(|| {
+                if i < self.f.frame.paramRegs.len() && (iu < self.nRegParams || self.f.frame.nRegParams > 0) {
+                    self.f.frame.paramRegs.get(i).cloned()
+                } else {
+                    None
+                }
+            });
             let stackOffset = if register.is_none() && i >= self.nRegParams as usize {
                 Some(self.argBase + (i - self.nRegParams as usize) as i64 * self.ptr)
             } else {
@@ -3492,9 +4213,10 @@ fn mergeStatesRefs(list: &[State]) -> State {
     out.regs = first.regs.iter().filter(|(k, v)| list[1..].iter().all(|s| s.regs.get(*k) == Some(*v))).map(|(k, v)| (k.clone(), v.clone())).collect();
     out.stack = Vec::new();
     out.lastCmp = None;
-    // Join the stack state instead of keeping the first predecessor's:
-    // the delta is usable only when every predecessor has a known entry and
-    // agrees on it. Mixed or conflicting deltas make the frame unknown.
+    out.lastFlag = None;
+    out.lastCmpWidth = 0;
+    out.outSlots = first.outSlots.iter().filter(|(k, v)| list[1..].iter().all(|s| s.outSlots.get(*k) == Some(*v))).map(|(k, v)| (k.clone(), v.clone())).collect();
+    out.clobbered = list.iter().flat_map(|s| s.clobbered.iter().cloned()).collect();
     let spAgree = first.stackKnown && list[1..].iter().all(|s| s.stackKnown && s.spDelta == first.spDelta);
     out.stackKnown = spAgree;
     out.spDelta = if spAgree { first.spDelta } else { 0 };
@@ -3557,7 +4279,6 @@ mod tests {
 
     #[test]
     fn preservesLegitimateStackArguments() {
-        // mov rax, [rsp+8]; ret (raw x86-64 uses SysV: 6 register args + 1 stack arg)
         let code: Vec<u8> = vec![0x48, 0x8b, 0x44, 0x24, 0x08, 0xc3];
         let (a, parsed) = analyzeBytes(&code);
         let f = &a.functions[0];
@@ -3570,8 +4291,6 @@ mod tests {
 
     #[test]
     fn stackArgPointerArithmeticIsNotAnotherArgument() {
-        // mov rax, [rsp+8]; mov eax, [rax+0x10]; ret
-        // a7 holds a pointer; a7 + 0x10 is value arithmetic, not a stack slot.
         let code: Vec<u8> = vec![0x48, 0x8b, 0x44, 0x24, 0x08, 0x8b, 0x40, 0x10, 0xc3];
         let p = pseudo(&code);
         assert!(p.code.contains("a7[4]"), "{}", p.code);
@@ -3581,7 +4300,6 @@ mod tests {
 
     #[test]
     fn conflictingStackDeltasDoNotRecoverStackArguments() {
-        // test rdi,rdi; je B; sub rsp,0x20; jmp M; B: sub rsp,0x30; M: mov rax,[rsp+0x60]; ret
         let code: Vec<u8> = vec![
             0x48, 0x85, 0xff, 0x74, 0x06, 0x48, 0x83, 0xec, 0x20, 0xeb, 0x04, 0x48, 0x83, 0xec, 0x30,
             0x48, 0x8b, 0x44, 0x24, 0x60, 0xc3,
@@ -3597,7 +4315,6 @@ mod tests {
 
     #[test]
     fn agreeingStackDeltasPreserveStackArgumentsThroughMerges() {
-        // test rdi,rdi; je B; sub rsp,0x20; jmp M; B: sub rsp,0x20; M: mov rax,[rsp+0x30]; ret
         let code: Vec<u8> = vec![
             0x48, 0x85, 0xff, 0x74, 0x06, 0x48, 0x83, 0xec, 0x20, 0xeb, 0x04, 0x48, 0x83, 0xec, 0x20,
             0x48, 0x8b, 0x44, 0x24, 0x30, 0xc3,
@@ -3611,8 +4328,6 @@ mod tests {
 
     #[test]
     fn dynamicStackAllocationDoesNotCreateStackArguments() {
-        // sub rsp,rcx; lea rbp,[rsp+0x80]; mov rax,[rbp+0x200]; ret
-        // The dynamic `sub rsp, rcx` makes the frame delta unknown.
         let code: Vec<u8> = vec![
             0x48, 0x29, 0xcc, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x85, 0x00, 0x02,
             0x00, 0x00, 0xc3,
@@ -3628,8 +4343,6 @@ mod tests {
 
     #[test]
     fn farDisplacementIsNotAStackArgument() {
-        // push rbp; mov rbp,rsp; mov rax,[rbp+0x2000]; pop rbp; ret
-        // Entry-relative coordinate 0x1ff8 is far outside the argument window.
         let code: Vec<u8> = vec![0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x85, 0x00, 0x20, 0x00, 0x00, 0x5d, 0xc3];
         let (a, parsed) = analyzeBytes(&code);
         let f = &a.functions[0];
@@ -3641,16 +4354,12 @@ mod tests {
 
     #[test]
     fn unreachableBlockUsesUnknownStackState() {
-        // Entry: jmp 0x10. At 0x10, with no CFG predecessor once the edge is removed:
-        //   mov rax,[rsp+8]; add rax,[rsp+0x130]; ret
         let mut code: Vec<u8> = vec![0xeb, 0x0e];
         code.extend(std::iter::repeat(0x90).take(14));
         code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x08, 0x48, 0x03, 0x84, 0x24, 0x30, 0x01, 0x00, 0x00, 0xc3]);
         let (a, parsed) = analyzeBytes(&code);
         let mut f = a.functions[0].clone();
         assert_eq!(f.blocks.len(), 2, "blocks={:?}", f.blocks.iter().map(|b| (b.start, b.end, b.succ.clone())).collect::<Vec<_>>());
-        // Drop the CFG edge so block 1 looks like an indirect-only target; the
-        // decoded jump still names it as the terminator target.
         f.blocks[0].succ.clear();
         f.edges.clear();
         f.frame = frame::analyze(&f, &parsed);
@@ -3664,9 +4373,6 @@ mod tests {
 
     #[test]
     fn leaRspWithIndexInvalidatesStackState() {
-        // lea rsp,[rsp+rdi*8]; mov rax,[rsp+0x30]; ret
-        // rdi is a used register argument (a1), but [rsp+0x30] must not become
-        // a stack argument: the indexed pivot made the stack delta unknown.
         let code: Vec<u8> = vec![0x48, 0x8d, 0x24, 0xfc, 0x48, 0x8b, 0x44, 0x24, 0x30, 0xc3];
         let (a, parsed) = analyzeBytes(&code);
         let f = &a.functions[0];
@@ -3679,7 +4385,6 @@ mod tests {
 
     #[test]
     fn movRspFromRegisterInvalidatesStackState() {
-        // mov rsp,rax; mov rax,[rsp+0x30]; ret
         let code: Vec<u8> = vec![0x48, 0x89, 0xc4, 0x48, 0x8b, 0x44, 0x24, 0x30, 0xc3];
         let (a, parsed) = analyzeBytes(&code);
         let f = &a.functions[0];
@@ -3691,7 +4396,6 @@ mod tests {
 
     #[test]
     fn xchgRspInvalidatesStackState() {
-        // xchg rax,rsp; mov rax,[rsp+0x30]; ret
         let code: Vec<u8> = vec![0x48, 0x94, 0x48, 0x8b, 0x44, 0x24, 0x30, 0xc3];
         let (a, parsed) = analyzeBytes(&code);
         let f = &a.functions[0];
@@ -3703,7 +4407,6 @@ mod tests {
 
     #[test]
     fn leaRbpFromGeneralRegisterClearsFramePointer() {
-        // push rbp; mov rbp,rsp; lea rbp,[rax]; mov rax,[rbp+0x30]; ret
         let code: Vec<u8> = vec![0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x28, 0x48, 0x8b, 0x45, 0x30, 0xc3];
         let (a, parsed) = analyzeBytes(&code);
         let f = &a.functions[0];
@@ -3715,7 +4418,6 @@ mod tests {
 
     #[test]
     fn leaRbpRelativeToFramePointerKeepsLocals() {
-        // push rbp; mov rbp,rsp; lea rbp,[rbp-0x10]; mov rax,[rbp+0x10]; ret
         let code: Vec<u8> = vec![0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x6d, 0xf0, 0x48, 0x8b, 0x45, 0x10, 0xc3];
         let (a, parsed) = analyzeBytes(&code);
         let f = &a.functions[0];
@@ -3727,8 +4429,6 @@ mod tests {
 
     #[test]
     fn leaveRestoresStackPointerForArguments() {
-        // push rbp; mov rbp,rsp; leave; mov rax,[rsp+8]; ret
-        // After leave rsp is back at the entry value, so [rsp+8] is a7 again.
         let code: Vec<u8> = vec![0x55, 0x48, 0x89, 0xe5, 0xc9, 0x48, 0x8b, 0x44, 0x24, 0x08, 0xc3];
         let (a, parsed) = analyzeBytes(&code);
         let f = &a.functions[0];
@@ -3740,7 +4440,6 @@ mod tests {
 
     #[test]
     fn loopBackEdgeKeepsCarriedUpdates() {
-        // xor eax,eax; xor edx,edx; L: add eax,edx; inc edx; cmp edx,ecx; jb L; ret
         let code: Vec<u8> = vec![0x31, 0xc0, 0x31, 0xd2, 0x01, 0xd0, 0xff, 0xc2, 0x39, 0xca, 0x72, 0xf8, 0xc3];
         let p = pseudo(&code);
         assert!(!p.code.contains("goto"), "{}", p.code);
@@ -3751,11 +4450,9 @@ mod tests {
 
     #[test]
     fn algebraOnRepeatedLoadsSimplifies() {
-        // mov eax,[rcx]; mov edx,[rcx]; xor eax,edx; ret
         let p = pseudo(&[0x8b, 0x01, 0x8b, 0x11, 0x31, 0xd0, 0xc3]);
         assert!(p.code.contains("return 0;"), "{}", p.code);
         assert!(!p.code.contains("^"), "{}", p.code);
-        // mov eax,[rcx]; and eax,eax; ret
         let p = pseudo(&[0x8b, 0x01, 0x21, 0xc0, 0xc3]);
         assert!(p.code.contains("return"), "{}", p.code);
         assert!(!p.code.contains("&"), "{}", p.code);
@@ -3763,7 +4460,6 @@ mod tests {
 
     #[test]
     fn constantCmovAndBranchFold() {
-        // mov eax,5; cmp eax,5; mov ecx,1; mov edx,2; cmove ecx,edx; mov eax,ecx; ret
         let code: Vec<u8> = vec![
             0xb8, 0x05, 0x00, 0x00, 0x00, 0x83, 0xf8, 0x05, 0xb9, 0x01, 0x00, 0x00, 0x00, 0xba, 0x02, 0x00,
             0x00, 0x00, 0x0f, 0x44, 0xca, 0x89, 0xc8, 0xc3,
@@ -3771,7 +4467,6 @@ mod tests {
         let p = pseudo(&code);
         assert!(p.code.contains("return 2;"), "{}", p.code);
         assert!(!p.code.contains("?"), "{}", p.code);
-        // mov eax,1; cmp eax,1; je B; mov eax,2; jmp C; B: mov eax,3; C: ret
         let code: Vec<u8> = vec![
             0xb8, 0x01, 0x00, 0x00, 0x00, 0x83, 0xf8, 0x01, 0x74, 0x07, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xeb,
             0x00, 0xb8, 0x03, 0x00, 0x00, 0x00, 0xc3,
@@ -3784,8 +4479,6 @@ mod tests {
 
     #[test]
     fn tempPointerRecoversStructFields() {
-        // Complex rax value (materialized as t1), then mov edx,[rax+0x10];
-        // add edx,[rax+0x20]; mov eax,edx; ret
         let code: Vec<u8> = vec![
             0x48, 0x89, 0xc8, 0x48, 0xc1, 0xc0, 0x07, 0x48, 0x01, 0xc8, 0x48, 0xc1, 0xc0, 0x0b, 0x48, 0x01,
             0xc8, 0x48, 0xc1, 0xc0, 0x0d, 0x48, 0x01, 0xc8, 0x8b, 0x50, 0x10, 0x03, 0x50, 0x20, 0x89, 0xd0, 0xc3,
@@ -3799,9 +4492,6 @@ mod tests {
 
     #[test]
     fn signedConstantComparisonsAreNotFoldedIncorrectly() {
-        // mov eax,0; cmp eax,-1; jl T; mov eax,1; jmp C; T: mov eax,2; C: ret
-        // The 32-bit signed compare 0 < -1 is false even though the decoder
-        // stores the immediate -1 as 0xffffffff; folding must not take jl.
         let code: Vec<u8> = vec![
             0xb8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xf8, 0xff, 0x7c, 0x07, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xeb,
             0x05, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3,
@@ -3809,7 +4499,6 @@ mod tests {
         let p = pseudo(&code);
         assert!(p.code.contains("if"), "{}", p.code);
         assert!(p.code.contains("t1 = 1;") && p.code.contains("t1 = 2;"), "{}", p.code);
-        // mov eax,0; cmp eax,-1; mov ecx,1; mov edx,2; cmovl ecx,edx; mov eax,ecx; ret
         let code: Vec<u8> = vec![
             0xb8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xf8, 0xff, 0xb9, 0x01, 0x00, 0x00, 0x00, 0xba, 0x02, 0x00,
             0x00, 0x00, 0x0f, 0x4c, 0xca, 0x89, 0xc8, 0xc3,
@@ -3821,7 +4510,6 @@ mod tests {
 
     #[test]
     fn loopWithDistinctLatchKeepsCarriedUpdates() {
-        // xor eax,eax; H: add eax,ecx; jmp L; L: dec ecx; test ecx,ecx; jnz H; ret
         let code: Vec<u8> = vec![0x31, 0xc0, 0x01, 0xc8, 0xeb, 0x00, 0xff, 0xc9, 0x85, 0xc9, 0x75, 0xf6, 0xc3];
         let p = pseudo(&code);
         assert!(!p.code.contains("goto"), "{}", p.code);
@@ -3833,8 +4521,6 @@ mod tests {
 
     #[test]
     fn negativeOffsetTempIsNotPromotedToStruct() {
-        // Complex rax value (materialized as t1), then mov edx,[rax-8];
-        // add edx,[rax-0x10]; mov eax,edx; ret
         let code: Vec<u8> = vec![
             0x48, 0x89, 0xc8, 0x48, 0xc1, 0xc0, 0x07, 0x48, 0x01, 0xc8, 0x48, 0xc1, 0xc0, 0x0b, 0x48, 0x01,
             0xc8, 0x48, 0xc1, 0xc0, 0x0d, 0x48, 0x01, 0xc8, 0x8b, 0x50, 0xf8, 0x03, 0x50, 0xf0, 0x89, 0xd0, 0xc3,
@@ -3847,9 +4533,6 @@ mod tests {
 
     #[test]
     fn enterNestedFrameSetsFramePointerAndStackDelta() {
-        // enter 0x20,2; mov rax,[rbp+0x10]; add rax,[rsp+0x40]; ret
-        // Two nested-frame pushes plus the frame pointer: rbp = rsp-8,
-        // rsp = entry-0x38. Both loads resolve to the same stack argument a7.
         let code: Vec<u8> = vec![0xc8, 0x20, 0x00, 0x02, 0x48, 0x8b, 0x45, 0x10, 0x48, 0x03, 0x44, 0x24, 0x40, 0xc3];
         let (a, parsed) = analyzeBytes(&code);
         let f = &a.functions[0];

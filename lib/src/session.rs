@@ -224,7 +224,6 @@ impl Session {
         Some(r)
     }
 
-    /// Decompiles one function with explicit resource limits and cancellation.
     pub fn decompileWith(&self, addr: u64, opts: &dec::DecompileOptions) -> Option<PseudoResult> {
         let a = self.analysis();
         let i = a.functionIndex(addr)?;
@@ -382,18 +381,14 @@ mod tests {
         data[0x100..0x100 + shstr.len()].copy_from_slice(&shstr);
         data[0x200..0x200 + 31].copy_from_slice(&code);
         data[0x240..0x24c].copy_from_slice(b"hello world\0");
-        // .eh_frame_hdr: version, ptr_enc, count_enc, table_enc, ptr, count=1, initial_loc, fde_ptr
         data[0x300..0x304].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
         data[0x308..0x30c].copy_from_slice(&1u32.to_le_bytes());
         data[0x30c..0x310].copy_from_slice(&(-0x1100i32).to_le_bytes());
         data[0x310..0x314].copy_from_slice(&0x20i32.to_le_bytes());
-        // .eh_frame FDE at 0x340 (va 0x402120): len=16, cie=0, initial_location pcrel sdata4, range=31
         data[0x340..0x344].copy_from_slice(&16u32.to_le_bytes());
         data[0x348..0x34c].copy_from_slice(&(-0x1128i32).to_le_bytes());
         data[0x34c..0x350].copy_from_slice(&31u32.to_le_bytes());
-        // .strtab at 0x380
         data[0x380..0x38a].copy_from_slice(b"\0sum_loop\0");
-        // .symtab at 0x3a0: null + sum_loop
         let sym = 0x3a0 + 24;
         data[sym..sym + 4].copy_from_slice(&1u32.to_le_bytes());
         data[sym + 4] = 0x12;

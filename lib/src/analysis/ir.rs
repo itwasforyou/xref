@@ -3,6 +3,23 @@ use crate::arch::{Cond, Flow, Insn, MemRef, Op, Operand, canonReg};
 use crate::bin::Parsed;
 use super::{Block, Function};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Min,
+    Max,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpUnOp {
+    Sqrt,
+    Abs,
+    Neg,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Const(u64),
@@ -13,6 +30,7 @@ pub enum Expr {
     Global(u64),
     Str(u64),
     Deref(Box<Expr>, u8),
+    FpMem(Box<Expr>),
     Reg(String),
     Add(Box<Expr>, Box<Expr>),
     Sub(Box<Expr>, Box<Expr>),
@@ -26,12 +44,23 @@ pub enum Expr {
     Rol(Box<Expr>, Box<Expr>),
     Ror(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
+    BitNot(Box<Expr>),
     Neg(Box<Expr>),
     Zx(Box<Expr>),
     Sx(Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     Cmp(&'static str, Box<Expr>, Box<Expr>),
+    Trunc(u8, Box<Expr>),
+    Div(bool, Box<Expr>, Box<Expr>),
+    Mod(bool, Box<Expr>, Box<Expr>),
+    FpBin(FpBinOp, u8, Box<Expr>, Box<Expr>),
+    FpUn(FpUnOp, u8, Box<Expr>),
+    FpConv(u8, Box<Expr>),
+    FpFromInt { fp_w: u8, int_w: u8, signed: bool, inner: Box<Expr> },
+    FpToInt { int_w: u8, signed: bool, trunc: bool, inner: Box<Expr> },
+    FpConst(u8, u64),
     Call(String, Vec<Expr>),
+    CallIndirect(Box<Expr>, Vec<Expr>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +75,7 @@ pub enum LVal {
 pub enum Stmt {
     Assign(LVal, Expr),
     Call(String, Vec<Expr>),
+    CallIndirect(Box<Expr>, Vec<Expr>),
     Return(Option<Expr>),
     If(Expr, Vec<Stmt>),
     Opaque(String),
@@ -593,7 +623,6 @@ impl IrFunction {
             });
         }
 
-        // backward liveness over registers
         let n = outBlocks.len();
         let mut liveIn: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
         let mut liveOut: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
@@ -680,12 +709,10 @@ mod tests {
 
     #[test]
     fn tracksStackVariablesInIr() {
-        // push rbp; mov rbp,rsp; sub rsp,0x10; mov [rbp-4],edi; mov eax,[rbp-4]; add rsp,0x10; pop rbp; ret
         let code: Vec<u8> = vec![0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x89, 0x7d, 0xfc, 0x8b, 0x45, 0xfc, 0x48, 0x83, 0xc4, 0x10, 0x5d, 0xc3];
         let s = rawSession(&code);
         let a = s.analysis();
         let ir = a.irAt(0).expect("ir");
-        // coordinates are relative to the stack pointer at function entry (rbp = -8 after push rbp)
         assert!(ir.stackAccesses.iter().any(|s| s.offset == -12 && s.write), "{:?}", ir.stackAccesses);
         assert!(ir.stackAccesses.iter().any(|s| s.offset == -12 && !s.write));
         assert!(ir.stackAccesses.iter().all(|s| s.offset != -12 || s.size == 4), "{:?}", ir.stackAccesses);
@@ -701,7 +728,6 @@ mod tests {
 
     #[test]
     fn lightweightStackAccessesMatchIrFunction() {
-        // push rbp; mov rbp,rsp; sub rsp,0x10; mov [rbp-4],edi; add dword [rbp-4],1; mov eax,[rbp-4]; add rsp,0x10; pop rbp; ret
         let code: Vec<u8> = vec![
             0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x89, 0x7d, 0xfc, 0x83, 0x45, 0xfc, 0x01,
             0x8b, 0x45, 0xfc, 0x48, 0x83, 0xc4, 0x10, 0x5d, 0xc3,
@@ -719,7 +745,6 @@ mod tests {
 
     #[test]
     fn recordsReadModifyWriteMemoryAccess() {
-        // push rbp; mov rbp,rsp; add dword [rbp-4], 1; pop rbp; ret
         let code: Vec<u8> = vec![0x55, 0x48, 0x89, 0xe5, 0x83, 0x45, 0xfc, 0x01, 0x5d, 0xc3];
         let s = rawSession(&code);
         let a = s.analysis();

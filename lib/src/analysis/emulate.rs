@@ -181,7 +181,6 @@ pub fn emulate(data: &[u8], parsed: &Parsed, a: &Analysis, run: &EmuRun) -> EmuR
             }
         }
     } else {
-        // stack args for cdecl / arm32: [sp+ptr] onwards
         let base = sp0 + if arch == "x86" { ptr } else { 0 };
         for (i, v) in run.args.iter().enumerate() {
             let addr = base + i as u64 * ptr;
@@ -189,7 +188,6 @@ pub fn emulate(data: &[u8], parsed: &Parsed, a: &Analysis, run: &EmuRun) -> EmuR
         }
     }
 
-    // sentinel return address
     let sentinel = if bits == 64 { SENTINEL } else { SENTINEL & 0xffff_ffff };
     m.regs.insert(spReg.into(), sp0 - ptr);
     m.writeInt(sp0 - ptr, ptr as u8, sentinel);
@@ -408,7 +406,6 @@ fn execInsn(m: &mut Machine, insn: &Insn, retReg: &str) -> Step {
             if let Some(n) = name.clone() {
                 m.calls.push(n.clone());
 
-                // known library behaviors useful for emulation
                 let cut = n.to_ascii_lowercase();
                 let cut = cut.rsplit('!').next().unwrap_or("").to_string();
 
@@ -420,7 +417,6 @@ fn execInsn(m: &mut Machine, insn: &Insn, retReg: &str) -> Step {
             }
 
             if importName.is_some() {
-                // imported library function without a model: assume it returns 0
                 m.setReg(retReg, 0);
                 return Step::Next;
             }
@@ -434,7 +430,6 @@ fn execInsn(m: &mut Machine, insn: &Insn, retReg: &str) -> Step {
                     Step::Jump(t)
                 }
                 _ => {
-                    // unknown indirect call: treat as returning 0
                     m.setReg(retReg, 0);
                     Step::Next
                 }
@@ -815,7 +810,6 @@ mod tests {
 
     #[test]
     fn jrcxzTestsRcxNotZeroFlag() {
-        // mov eax,1; jrcxz +5; mov eax,2; ret
         let r = run(&[0xB8, 1, 0, 0, 0, 0xE3, 0x05, 0xB8, 2, 0, 0, 0, 0xC3]);
         assert_eq!(r.stopped, "returned");
         assert_eq!(r.value, 1);
@@ -823,7 +817,6 @@ mod tests {
 
     #[test]
     fn loopDecrementsRcx() {
-        // mov ecx,2; loop -2; mov eax,42; ret
         let r = run(&[0xB9, 2, 0, 0, 0, 0xE2, 0xFE, 0xB8, 42, 0, 0, 0, 0xC3]);
         assert_eq!(r.stopped, "returned");
         assert_eq!(r.value, 42);
@@ -832,10 +825,8 @@ mod tests {
 
     #[test]
     fn movzxAndMovsxUseSourceWidth() {
-        // mov ebx,0x1234; movzx eax,bx; ret
         let r = run(&[0xBB, 0x34, 0x12, 0, 0, 0x0F, 0xB7, 0xC3, 0xC3]);
         assert_eq!(r.value, 0x1234);
-        // mov ebx,0xFFFC; movsx eax,bx; ret
         let r = run(&[0xBB, 0xFC, 0xFF, 0, 0, 0x0F, 0xBF, 0xC3, 0xC3]);
         assert_eq!(r.value, 0xffff_fffc);
     }

@@ -2,7 +2,7 @@ node_modules
 dist
 /target
 /src-tauri/gen
-lib/tests/
 *.log
-.DS_Store.vite/
+.DS_Store
 .vite/
+nightly/

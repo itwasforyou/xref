@@ -174,10 +174,15 @@ fn vecReg(n: u32, ty: &str) -> String {
     format!("v{}.{}", n & 31, ty)
 }
 
-fn fpImm(imm8: u32, isDouble: bool) -> f64 {
+fn fpImmBits(imm8: u32, sz: u32) -> (f64, u64) {
+    let (expBits, fracBits): (u32, u32) = match sz {
+        0 => (8, 23),
+        1 => (11, 52),
+        3 => (5, 10),
+        _ => (8, 23),
+    };
     let sign = (imm8 >> 7) & 1;
     let b6 = (imm8 >> 6) & 1;
-    let (expBits, fracBits): (u32, u32) = if isDouble { (11, 52) } else { (8, 23) };
     let mut exp: u64 = ((1 - b6) as u64) << (expBits - 1);
 
     for i in 0..(expBits - 3) {
@@ -190,11 +195,23 @@ fn fpImm(imm8: u32, isDouble: bool) -> f64 {
     let frac = ((imm8 & 0xf) as u64) << (fracBits - 4);
     let bits = ((sign as u64) << (expBits + fracBits)) | (exp << fracBits) | frac;
 
-    if isDouble {
-        f64::from_bits(bits)
-    } else {
-        f32::from_bits(bits as u32) as f64
-    }
+    let val = match sz {
+        0 => f32::from_bits(bits as u32) as f64,
+        1 => f64::from_bits(bits),
+        _ => {
+            let e = ((bits >> 10) & 0x1f) as i32;
+            let f = (bits & 0x3ff) as f64 / 1024.0;
+            let mag = if e == 0 {
+                f * 2f64.powi(-14)
+            } else if e == 31 {
+                if f == 0.0 { f64::INFINITY } else { f64::NAN }
+            } else {
+                (1.0 + f) * 2f64.powi(e - 15)
+            };
+            if (bits >> 15) & 1 != 0 { -mag } else { mag }
+        }
+    };
+    (val, bits)
 }
 
 fn fmtFpImm(v: f64) -> String {
@@ -540,7 +557,15 @@ impl A64 {
             let rt = w & 31;
 
             if v == 1 {
-                return Ok(self.plain("simd", Op::Other, Flow::Next));
+                let (prefix, bytes) = match opc {
+                    0 => ("s", 4u8),
+                    1 => ("d", 8u8),
+                    2 => ("q", 16u8),
+                    _ => return Ok(self.other()),
+                };
+                let reg = format!("{}{}", prefix, rt);
+                let mem = Operand::Mem(MemRef { base: None, index: None, scale: 1, disp: target as i64, size: bytes, seg: None, abs: Some(target) });
+                return Ok(self.make("ldr", vec![Operand::Reg(reg), mem], Op::Mov, None, Flow::Next, None));
             }
 
             if opc == 3 {
@@ -591,7 +616,7 @@ impl A64 {
             let rn = (w >> 5) & 31;
             let rt = w & 31;
 
-            if opc == 3 || !(1..=3).contains(&mode) || (opc == 1 && !load) {
+            if opc == 3 || !(1..=3).contains(&mode) || (!v && opc == 1 && !load) {
                 return Ok(self.other());
             }
 
@@ -615,8 +640,7 @@ impl A64 {
                 _ => format!("{}, {}, {}", r1, r2, fmtMem(&mem)),
             };
             let ops = vec![Operand::Reg(r1), Operand::Reg(r2), Operand::Mem(mem)];
-            let op = if v { Op::Other } else { Op::Mov };
-            return Ok(self.makeRaw(name, text, ops, op, None, Flow::Next, None));
+            return Ok(self.makeRaw(name, text, ops, Op::Mov, None, Flow::Next, None));
         }
 
         if (w & 0x3b000000) == 0x39000000 {
@@ -951,7 +975,7 @@ impl A64 {
         if (w & 0x5f200c00) == 0x1e200800 {
             let sz = (w >> 22) & 3;
 
-            if sz > 1 {
+            if sz == 2 {
                 return None;
             }
 
@@ -984,7 +1008,7 @@ impl A64 {
         if (w & 0x5f000000) == 0x1f000000 {
             let sz = (w >> 22) & 3;
 
-            if sz > 1 {
+            if sz == 2 {
                 return None;
             }
 
@@ -1006,7 +1030,7 @@ impl A64 {
         if (w & 0x5f203c00) == 0x1e202000 {
             let sz = (w >> 22) & 3;
 
-            if sz > 1 {
+            if sz == 2 {
                 return None;
             }
 
@@ -1024,7 +1048,7 @@ impl A64 {
         if (w & 0x5f201c00) == 0x1e200400 {
             let sz = (w >> 22) & 3;
 
-            if sz > 1 {
+            if sz == 2 {
                 return None;
             }
 
@@ -1041,7 +1065,7 @@ impl A64 {
         if (w & 0x5f200c00) == 0x1e200c00 {
             let sz = (w >> 22) & 3;
 
-            if sz > 1 {
+            if sz == 2 {
                 return None;
             }
 
@@ -1058,7 +1082,7 @@ impl A64 {
             let sf = (w >> 31) & 1 != 0;
             let sz = (w >> 22) & 3;
 
-            if sz > 1 {
+            if sz == 2 {
                 return None;
             }
 
@@ -1088,7 +1112,7 @@ impl A64 {
         if (w & 0x5f207c00) == 0x1e204000 {
             let sz = (w >> 22) & 3;
 
-            if sz > 1 {
+            if sz == 2 {
                 return None;
             }
 
@@ -1100,7 +1124,7 @@ impl A64 {
                 1 => ("fabs", Op::Other),
                 2 => ("fneg", Op::Other),
                 3 => ("fsqrt", Op::Other),
-                4 | 5 => ("fcvt", Op::Other),
+                4 | 5 | 7 => ("fcvt", Op::Other),
                 8 => ("frintn", Op::Other),
                 9 => ("frintp", Op::Other),
                 10 => ("frintm", Op::Other),
@@ -1110,23 +1134,33 @@ impl A64 {
                 15 => ("frinti", Op::Other),
                 _ => return None,
             };
-            let (dstSz, srcSz) = if opc == 4 { (0, 1) } else if opc == 5 { (1, 0) } else { (sz, sz) };
+            let (dstSz, srcSz) = match opc {
+                4 => (0, sz),
+                5 => (1, sz),
+                7 => (3, sz),
+                _ => (sz, sz),
+            };
             return Some(self.make(name, vec![Operand::Reg(fpr(rd, dstSz)), Operand::Reg(fpr(rn, srcSz))], dop, None, Flow::Next, None));
         }
 
         if (w & 0x7f3ffc00) == 0x1e260000 || (w & 0x7f3ffc00) == 0x1e270000 {
-            let b31 = (w >> 31) & 1;
-            let b22 = (w >> 22) & 1;
+            let ty = (w >> 22) & 3;
+            let sf = (w >> 31) & 1 != 0;
+            let (fpPrefix, gpr64) = match ty {
+                0 => ("s", false),
+                1 => ("d", true),
+                3 => ("h", false),
+                _ => return None,
+            };
 
-            if b31 != b22 {
+            if gpr64 != sf {
                 return None;
             }
 
-            let dbl = b31 == 1;
             let rd = w & 31;
             let rn = (w >> 5) & 31;
-            let gprOf = |n: u32| format!("{}{}", if dbl { "x" } else { "w" }, n);
-            let fpOf = |n: u32| format!("{}{}", if dbl { "d" } else { "s" }, n);
+            let gprOf = |n: u32| format!("{}{}", if gpr64 { "x" } else { "w" }, n);
+            let fpOf = |n: u32| format!("{}{}", fpPrefix, n);
 
             if (w & 0x7f3ffc00) == 0x1e260000 {
                 return Some(self.make("fmov", vec![Operand::Reg(gprOf(rd)), Operand::Reg(fpOf(rn))], Op::Mov, None, Flow::Next, None));
@@ -1135,24 +1169,114 @@ impl A64 {
             return Some(self.make("fmov", vec![Operand::Reg(fpOf(rd)), Operand::Reg(gprOf(rn))], Op::Mov, None, Flow::Next, None));
         }
 
-        if (w & 0x5f801000) == 0x1e001000 && (w & 0x00200000) != 0 {
+        if (w & 0x5f001000) == 0x1e001000 && (w & 0x00200000) != 0 {
             let sz = (w >> 22) & 3;
 
-            if sz > 1 {
+            if sz == 2 {
                 return None;
             }
 
             let imm8 = (w >> 13) & 0xff;
-            let val = fpImm(imm8, sz == 1);
+            let (val, bits) = fpImmBits(imm8, sz);
             let rd = fpr(w & 31, sz);
             let text = format!("{}, {}", rd, fmtFpImm(val));
-            return Some(self.makeRaw("fmov", text, vec![Operand::Reg(rd), Operand::Imm(0)], Op::Other, None, Flow::Next, None));
+            return Some(self.makeRaw("fmov", text, vec![Operand::Reg(rd), Operand::Imm(bits as i64)], Op::Other, None, Flow::Next, None));
         }
 
         None
     }
 
     fn simd(&self, w: u32) -> Option<Insn> {
+        if (w & 0xbf201000) == 0x0c000000 {
+            let nib = (w >> 12) & 0xf;
+            let (nregs, structN) = match nib {
+                0 => (4usize, 4u32),
+                2 => (4, 1),
+                4 => (3, 3),
+                6 => (3, 1),
+                8 => (2, 2),
+                0xa => (2, 1),
+                _ => return None,
+            };
+            let q = (w >> 30) & 1 != 0;
+            let load = (w >> 22) & 1 != 0;
+            let post = (w >> 23) & 1 != 0;
+            let rm = (w >> 16) & 31;
+            let size = (w >> 10) & 3;
+
+            if size == 3 && !q {
+                return None;
+            }
+
+            let rn = gpr((w >> 5) & 31, true, true);
+            let rt = w & 31;
+
+            if rt as usize + nregs > 32 {
+                return None;
+            }
+
+            let ty = vecTypeOf(q, size);
+            let regs: Vec<String> = (0..nregs).map(|k| vecReg(rt + k as u32, ty)).collect();
+            let regBytes: u32 = if q { 16 } else { 8 };
+            let total = (nregs as u32) * regBytes;
+            let mem = MemRef { base: Some(rn.clone()), index: None, scale: 1, disp: 0, size: total as u8, seg: None, abs: None };
+            let text = if post && rm == 31 {
+                format!("{{{}}}, [{}], #{}", regs.join(", "), rn, total)
+            } else if !post && rm == 0 {
+                format!("{{{}}}, [{}]", regs.join(", "), rn)
+            } else {
+                return None;
+            };
+            let mut ops: Vec<Operand> = regs.into_iter().map(Operand::Reg).collect();
+            if load { ops.push(Operand::Mem(mem)); } else { ops.insert(0, Operand::Mem(mem)); }
+            let prefix = if load { "ld" } else { "st" };
+            let name = format!("{}{}", prefix, structN);
+            return Some(self.makeRaw(&name, text, ops, Op::Mov, None, Flow::Next, None));
+        }
+
+        if (w & 0xbf000000) == 0x0d000000 && ((w >> 22) & 1) != 0 {
+            let nib = (w >> 12) & 0xf;
+
+            if nib != 0xc && nib != 0xe {
+                return None;
+            }
+
+            let q = (w >> 30) & 1 != 0;
+            let post = (w >> 23) & 1 != 0;
+            let rm = (w >> 16) & 31;
+            let hi = (w >> 21) & 1 != 0;
+            let count: u32 = (if nib == 0xe { 2 } else { 0 }) + if hi { 1 } else { 0 } + 1;
+            let size = (w >> 10) & 3;
+
+            if size == 3 && !q {
+                return None;
+            }
+
+            let rn = gpr((w >> 5) & 31, true, true);
+            let rt = w & 31;
+
+            if rt + count > 32 {
+                return None;
+            }
+
+            let ty = vecTypeOf(q, size);
+            let regs: Vec<String> = (0..count).map(|k| vecReg(rt + k, ty)).collect();
+            let elemBytes = 1u32 << size;
+            let total = count * elemBytes;
+            let mem = MemRef { base: Some(rn.clone()), index: None, scale: 1, disp: 0, size: total as u8, seg: None, abs: None };
+            let text = if post && rm == 31 {
+                format!("{{{}}}, [{}], #{}", regs.join(", "), rn, total)
+            } else if !post && rm == 0 {
+                format!("{{{}}}, [{}]", regs.join(", "), rn)
+            } else {
+                return None;
+            };
+            let mut ops: Vec<Operand> = regs.into_iter().map(Operand::Reg).collect();
+            ops.push(Operand::Mem(mem));
+            let name = format!("ld{}r", count);
+            return Some(self.makeRaw(&name, text, ops, Op::Mov, None, Flow::Next, None));
+        }
+
         if (w & 0x9f200400) == 0x0e200400 {
             let q = (w >> 30) & 1 != 0;
             let u = (w >> 29) & 1 != 0;
@@ -1167,6 +1291,10 @@ impl A64 {
                 (0x19, false, true) => Some("fmls"),
                 (0x1a, false, false) => Some("fadd"),
                 (0x1a, false, true) => Some("fsub"),
+                (0x1a, true, false) => Some("faddp"),
+                (0x1a, true, true) => Some("fabd"),
+                (0x18, false, false) => Some("fmaxnm"),
+                (0x18, false, true) => Some("fminnm"),
                 (0x1b, true, false) => Some("fmul"),
                 (0x1e, false, false) => Some("fmax"),
                 (0x1e, false, true) => Some("fmin"),
@@ -1187,8 +1315,8 @@ impl A64 {
                 let a = vecReg(rn, ty);
                 let b = vecReg(rm, ty);
                 let op = match name {
-                    "fadd" => Op::Add,
-                    "fsub" => Op::Sub,
+                    "fadd" | "faddp" => Op::Add,
+                    "fsub" | "fabd" => Op::Sub,
                     "fmul" => Op::Mul,
                     "fdiv" => Op::Div,
                     "fcmeq" | "fcmgt" | "fcmge" => Op::Cmp,
@@ -1219,6 +1347,52 @@ impl A64 {
             return Some(self.make(name, vec![Operand::Reg(dst), Operand::Reg(a), Operand::Reg(b)], op, None, Flow::Next, None));
         }
 
+        if (w & 0x9f3e0c00) == 0x0e200800 {
+            let q = (w >> 30) & 1 != 0;
+            let u = (w >> 29) & 1 != 0;
+            let b23 = (w >> 23) & 1 != 0;
+            let sz = (w >> 22) & 1 != 0;
+            let b16 = (w >> 16) & 1 != 0;
+            let opc = (w >> 12) & 0xf;
+
+            if sz && !q {
+                return None;
+            }
+
+            let ty = if sz { "2d" } else if q { "4s" } else { "2s" };
+            let name = match (u, b23, b16, opc) {
+                (false, true, false, 0xf) => Some(("fabs", false)),
+                (true, true, false, 0xf) => Some(("fneg", false)),
+                (true, true, true, 0xf) => Some(("fsqrt", false)),
+                (false, false, true, 0x8) => Some(("frintn", false)),
+                (true, false, true, 0x8) => Some(("frinta", false)),
+                (false, true, true, 0x8) => Some(("frintp", false)),
+                (false, false, true, 0x9) => Some(("frintm", false)),
+                (true, false, true, 0x9) => Some(("frintx", false)),
+                (false, true, true, 0x9) => Some(("frintz", false)),
+                (true, true, true, 0x9) => Some(("frinti", false)),
+                (false, true, true, 0xd) => Some(("frecpe", false)),
+                (true, true, true, 0xd) => Some(("frsqrte", false)),
+                (false, true, false, 0xc) => Some(("fcmgt", true)),
+                (true, true, false, 0xc) => Some(("fcmge", true)),
+                (false, true, false, 0xd) => Some(("fcmeq", true)),
+                (true, true, false, 0xd) => Some(("fcmle", true)),
+                (false, true, false, 0xe) => Some(("fcmlt", true)),
+                _ => None,
+            };
+            let Some((name, isCmp)) = name else { return None; };
+            let dst = vecReg(w & 31, ty);
+            let src = vecReg((w >> 5) & 31, ty);
+
+            if isCmp {
+                let text = format!("{}, {}, #0.0", dst, src);
+                let ops = vec![Operand::Reg(dst), Operand::Reg(src), Operand::Imm(0)];
+                return Some(self.makeRaw(name, text, ops, Op::Cmp, None, Flow::Next, None));
+            }
+
+            return Some(self.make(name, vec![Operand::Reg(dst), Operand::Reg(src)], Op::Other, None, Flow::Next, None));
+        }
+
         if (w & 0x9f800400) == 0x0f000400 {
             let immh = (w >> 19) & 0xf;
 
@@ -1234,21 +1408,57 @@ impl A64 {
                     return None;
                 }
 
-                let (ty, value): (&'static str, u64) = match cmode {
-                    0x0 if !u => (if q { "4s" } else { "2s" }, imm8 as u64),
-                    0x2 if !u => (if q { "4s" } else { "2s" }, (imm8 as u64) << 8),
-                    0x4 if !u => (if q { "4s" } else { "2s" }, (imm8 as u64) << 16),
-                    0x6 if !u => (if q { "4s" } else { "2s" }, (imm8 as u64) << 24),
-                    0x8 if !u => (if q { "8h" } else { "4h" }, imm8 as u64),
-                    0xa if !u => (if q { "8h" } else { "4h" }, (imm8 as u64) << 8),
-                    0xe if !u => (if q { "16b" } else { "8b" }, imm8 as u64),
-                    0xe if u && q && imm8 == 0 => ("2d", 0),
+                if cmode & 1 != 0 {
+                    let (ty, shift) = match cmode {
+                        0x1 => (if q { "4s" } else { "2s" }, 0u32),
+                        0x3 => (if q { "4s" } else { "2s" }, 8),
+                        0x5 => (if q { "4s" } else { "2s" }, 16),
+                        0x7 => (if q { "4s" } else { "2s" }, 24),
+                        0x9 => (if q { "8h" } else { "4h" }, 0),
+                        0xb => (if q { "8h" } else { "4h" }, 8),
+                        _ => return None,
+                    };
+                    let name = if u { "bic" } else { "orr" };
+                    let val = (imm8 as u64) << shift;
+                    let dst = vecReg(rd, ty);
+                    let immText = if imm8 < 10 { format!("#{}", imm8) } else { format!("#0x{:x}", imm8) };
+                    let text = if shift > 0 {
+                        format!("{}, {}, lsl #{}", dst, immText, shift)
+                    } else {
+                        format!("{}, {}", dst, immText)
+                    };
+                    return Some(self.makeRaw(name, text, vec![Operand::Reg(dst), Operand::Imm(val as i64)], Op::Other, None, Flow::Next, None));
+                }
+
+                if cmode == 0xe && u {
+                    if imm8 != 0 {
+                        return None;
+                    }
+                    let dst = if q { vecReg(rd, "2d") } else { format!("d{}", rd) };
+                    let text = format!("{}, #0", dst);
+                    return Some(self.makeRaw("movi", text, vec![Operand::Reg(dst), Operand::Imm(0)], Op::Other, None, Flow::Next, None));
+                }
+
+                let (ty, shift): (&'static str, u32) = match cmode {
+                    0x0 => (if q { "4s" } else { "2s" }, 0),
+                    0x2 => (if q { "4s" } else { "2s" }, 8),
+                    0x4 => (if q { "4s" } else { "2s" }, 16),
+                    0x6 => (if q { "4s" } else { "2s" }, 24),
+                    0x8 => (if q { "8h" } else { "4h" }, 0),
+                    0xa => (if q { "8h" } else { "4h" }, 8),
+                    0xe if !u => (if q { "16b" } else { "8b" }, 0),
                     _ => return None,
                 };
+                let name = if u { "mvni" } else { "movi" };
+                let val = (imm8 as u64) << shift;
                 let dst = vecReg(rd, ty);
-                let immText = if value < 10 { format!("#{}", value) } else { format!("#0x{:x}", value) };
-                let text = format!("{}, {}", dst, immText);
-                return Some(self.makeRaw("movi", text, vec![Operand::Reg(dst), Operand::Imm(value as i64)], Op::Other, None, Flow::Next, None));
+                let immText = if imm8 < 10 { format!("#{}", imm8) } else { format!("#0x{:x}", imm8) };
+                let text = if shift > 0 {
+                    format!("{}, {}, lsl #{}", dst, immText, shift)
+                } else {
+                    format!("{}, {}", dst, immText)
+                };
+                return Some(self.makeRaw(name, text, vec![Operand::Reg(dst), Operand::Imm(val as i64)], Op::Other, None, Flow::Next, None));
             }
 
             let q = (w >> 30) & 1 != 0;
@@ -1346,7 +1556,7 @@ impl A64 {
             let mem = MemRef { base: Some(rn), index: None, scale: 1, disp, size: bytes as u8, seg: None, abs: None };
             let text = format!("{}, {}", reg, fmtMem(&mem));
             let ops = if load { vec![Operand::Reg(reg), Operand::Mem(mem)] } else { vec![Operand::Mem(mem), Operand::Reg(reg)] };
-            return Some(self.makeRaw(if load { "ldr" } else { "str" }, text, ops, Op::Other, None, Flow::Next, None));
+            return Some(self.makeRaw(if load { "ldr" } else { "str" }, text, ops, Op::Mov, None, Flow::Next, None));
         }
 
         let isRegOff = (w & 0x3b200c00) == 0x38200800;
@@ -1391,7 +1601,7 @@ impl A64 {
             let mem = MemRef { base: Some(rn.clone()), index: Some(idx.clone()), scale: (1u32 << shift) as u8, disp: 0, size: bytes as u8, seg: None, abs: None };
             let text = format!("{}, [{}, {}]", reg, rn, idxText);
             let ops = if load { vec![Operand::Reg(reg), Operand::Mem(mem)] } else { vec![Operand::Mem(mem), Operand::Reg(reg)] };
-            return Some(self.makeRaw(if load { "ldr" } else { "str" }, text, ops, Op::Other, None, Flow::Next, None));
+            return Some(self.makeRaw(if load { "ldr" } else { "str" }, text, ops, Op::Mov, None, Flow::Next, None));
         }
 
         let mode = (w >> 10) & 3;
@@ -1409,7 +1619,7 @@ impl A64 {
             _ => format!("{}, {}!", reg, fmtMem(&mem)),
         };
         let ops = if load { vec![Operand::Reg(reg), Operand::Mem(mem)] } else { vec![Operand::Mem(mem), Operand::Reg(reg)] };
-        Some(self.makeRaw(name, text, ops, Op::Other, None, Flow::Next, None))
+        Some(self.makeRaw(name, text, ops, Op::Mov, None, Flow::Next, None))
     }
 
 }
@@ -1452,6 +1662,10 @@ pub fn decode(bytes: &[u8], address: u64) -> Result<Insn, String> {
     }
 
     if op0 & 0b1110 == 0b1010 {
+        return d.branch(w);
+    }
+
+    if (w & 0x3b000000) == 0x18000000 {
         return d.branch(w);
     }
 
@@ -1631,6 +1845,136 @@ mod tests {
         assert_eq!((w2.mnemonic.as_str(), w2.operands.as_str()), ("str", "q0, [x1, #-0x10]!"));
         let x = at(0x4cdf7820, 0x1000);
         assert_eq!((x.mnemonic.as_str(), x.operands.as_str()), ("ld1", "{v0.4s}, [x1], #16"));
+    }
+
+    #[test]
+    fn decodesVectorLoadsStoresAndPairs() {
+        let a = at(0x3dc00100, 0x1000);
+        assert_eq!((a.mnemonic.as_str(), a.operands.as_str(), a.op), ("ldr", "q0, [x8]", Op::Mov));
+        assert!(matches!(a.ops.get(1), Some(Operand::Mem(m)) if m.size == 16 && m.disp == 0));
+
+        let b = at(0x3c9e03a0, 0x1000);
+        assert_eq!((b.mnemonic.as_str(), b.operands.as_str(), b.op), ("stur", "q0, [x29, #-0x20]", Op::Mov));
+        assert!(matches!(b.ops.get(0), Some(Operand::Mem(m)) if m.size == 16 && m.disp == -0x20));
+
+        let c = at(0xadbf07e0, 0x1000);
+        assert_eq!((c.mnemonic.as_str(), c.operands.as_str(), c.op), ("stp", "q0, q1, [sp, #-0x20]!", Op::Mov));
+        let d = at(0xacc107e0, 0x1000);
+        assert_eq!((d.mnemonic.as_str(), d.operands.as_str(), d.op), ("ldp", "q0, q1, [sp], #0x20", Op::Mov));
+    }
+
+    #[test]
+    fn decodesFpPairsHalfPrecisionAndLiterals() {
+        let p = at(0x6dbf07e0, 0x1000);
+        assert_eq!((p.mnemonic.as_str(), p.operands.as_str(), p.op), ("stp", "d0, d1, [sp, #-0x10]!", Op::Mov));
+        assert!(matches!(p.ops.get(2), Some(Operand::Mem(m)) if m.size == 8 && m.disp == -16));
+
+        let h1 = at(0x1e23c000, 0x1000);
+        assert_eq!((h1.mnemonic.as_str(), h1.operands.as_str()), ("fcvt", "h0, s0"));
+        let h2 = at(0x1ee24020, 0x1000);
+        assert_eq!((h2.mnemonic.as_str(), h2.operands.as_str()), ("fcvt", "s0, h1"));
+        let h3 = at(0x1e63c020, 0x1000);
+        assert_eq!((h3.mnemonic.as_str(), h3.operands.as_str()), ("fcvt", "h0, d1"));
+        let h4 = at(0x1ee2c020, 0x1000);
+        assert_eq!((h4.mnemonic.as_str(), h4.operands.as_str()), ("fcvt", "d0, h1"));
+        let c1 = at(0x1ee20000, 0x1000);
+        assert_eq!((c1.mnemonic.as_str(), c1.operands.as_str()), ("scvtf", "h0, w0"));
+        let c2 = at(0x1ef80000, 0x1000);
+        assert_eq!((c2.mnemonic.as_str(), c2.operands.as_str()), ("fcvtzs", "w0, h0"));
+        let m1 = at(0x1ee60000, 0x1000);
+        assert_eq!((m1.mnemonic.as_str(), m1.operands.as_str(), m1.op), ("fmov", "w0, h0", Op::Mov));
+        let m2 = at(0x1ee70000, 0x1000);
+        assert_eq!((m2.mnemonic.as_str(), m2.operands.as_str(), m2.op), ("fmov", "h0, w0", Op::Mov));
+
+        let i1 = at(0x1e2e1000, 0x1000);
+        assert_eq!((i1.mnemonic.as_str(), i1.operands.as_str()), ("fmov", "s0, #1.0"));
+        assert!(matches!(i1.ops.get(1), Some(Operand::Imm(v)) if *v as u64 == 0x3f80_0000));
+        let i2 = at(0x1e709000, 0x1000);
+        assert_eq!((i2.mnemonic.as_str(), i2.operands.as_str()), ("fmov", "d0, #-2.5"));
+        assert!(matches!(i2.ops.get(1), Some(Operand::Imm(v)) if *v as u64 == 0xc004_0000_0000_0000));
+        let i3 = at(0x1eee1000, 0x1000);
+        assert_eq!((i3.mnemonic.as_str(), i3.operands.as_str()), ("fmov", "h0, #1.0"));
+        assert!(matches!(i3.ops.get(1), Some(Operand::Imm(v)) if *v == 0x3c00));
+
+        let s = at(0x1c000000, 0x1000);
+        assert_eq!((s.mnemonic.as_str(), s.operands.as_str(), s.op), ("ldr", "s0, 0x1000", Op::Mov));
+        let d = at(0x5c000000, 0x1000);
+        assert_eq!((d.mnemonic.as_str(), d.operands.as_str(), d.op), ("ldr", "d0, 0x1000", Op::Mov));
+        let q = at(0x9c000000, 0x1000);
+        assert_eq!((q.mnemonic.as_str(), q.operands.as_str(), q.op), ("ldr", "q0, 0x1000", Op::Mov));
+        assert!(matches!(q.ops.get(1), Some(Operand::Mem(m)) if m.abs == Some(0x1000) && m.size == 16));
+    }
+
+    #[test]
+    fn decodesVectorFpMiscAndMultipleStructures() {
+        let fabs = at(0x4ea0f820, 0x1000);
+        assert_eq!((fabs.mnemonic.as_str(), fabs.operands.as_str()), ("fabs", "v0.4s, v1.4s"));
+        let fneg = at(0x6ee0f820, 0x1000);
+        assert_eq!((fneg.mnemonic.as_str(), fneg.operands.as_str()), ("fneg", "v0.2d, v1.2d"));
+        let sqrt = at(0x6ee1f820, 0x1000);
+        assert_eq!((sqrt.mnemonic.as_str(), sqrt.operands.as_str()), ("fsqrt", "v0.2d, v1.2d"));
+        let frintn = at(0x4e618820, 0x1000);
+        assert_eq!((frintn.mnemonic.as_str(), frintn.operands.as_str()), ("frintn", "v0.2d, v1.2d"));
+        let frinta = at(0x6e218820, 0x1000);
+        assert_eq!((frinta.mnemonic.as_str(), frinta.operands.as_str()), ("frinta", "v0.4s, v1.4s"));
+        let frintm = at(0x4e219820, 0x1000);
+        assert_eq!((frintm.mnemonic.as_str(), frintm.operands.as_str()), ("frintm", "v0.4s, v1.4s"));
+        let frecpe = at(0x4ea1d820, 0x1000);
+        assert_eq!((frecpe.mnemonic.as_str(), frecpe.operands.as_str()), ("frecpe", "v0.4s, v1.4s"));
+        let frsqrte = at(0x6ee1d820, 0x1000);
+        assert_eq!((frsqrte.mnemonic.as_str(), frsqrte.operands.as_str()), ("frsqrte", "v0.2d, v1.2d"));
+        let zc = at(0x6ea0d820, 0x1000);
+        assert_eq!((zc.mnemonic.as_str(), zc.operands.as_str(), zc.op), ("fcmle", "v0.4s, v1.4s, #0.0", Op::Cmp));
+        let lt = at(0x4ea0e820, 0x1000);
+        assert_eq!((lt.mnemonic.as_str(), lt.operands.as_str(), lt.op), ("fcmlt", "v0.4s, v1.4s, #0.0", Op::Cmp));
+        let gt0 = at(0x4ea0c820, 0x1000);
+        assert_eq!((gt0.mnemonic.as_str(), gt0.operands.as_str()), ("fcmgt", "v0.4s, v1.4s, #0.0"));
+        let addp = at(0x6e62d420, 0x1000);
+        assert_eq!((addp.mnemonic.as_str(), addp.operands.as_str(), addp.op), ("faddp", "v0.2d, v1.2d, v2.2d", Op::Add));
+        let abd = at(0x6ea2d420, 0x1000);
+        assert_eq!((abd.mnemonic.as_str(), abd.operands.as_str(), abd.op), ("fabd", "v0.4s, v1.4s, v2.4s", Op::Sub));
+        let mx = at(0x4e22c420, 0x1000);
+        assert_eq!((mx.mnemonic.as_str(), mx.operands.as_str()), ("fmaxnm", "v0.4s, v1.4s, v2.4s"));
+        let mn = at(0x4ee2c420, 0x1000);
+        assert_eq!((mn.mnemonic.as_str(), mn.operands.as_str()), ("fminnm", "v0.2d, v1.2d, v2.2d"));
+
+        let movi8 = at(0x4f00e640, 0x1000);
+        assert_eq!((movi8.mnemonic.as_str(), movi8.operands.as_str()), ("movi", "v0.16b, #0x12"));
+        let mvni = at(0x6f008640, 0x1000);
+        assert_eq!((mvni.mnemonic.as_str(), mvni.operands.as_str()), ("mvni", "v0.8h, #0x12"));
+        let mvni_s = at(0x6f0727e0, 0x1000);
+        assert_eq!((mvni_s.mnemonic.as_str(), mvni_s.operands.as_str()), ("mvni", "v0.4s, #0xff, lsl #8"));
+        let movi_z = at(0x6f00e400, 0x1000);
+        assert_eq!((movi_z.mnemonic.as_str(), movi_z.operands.as_str()), ("movi", "v0.2d, #0"));
+        let movi_d = at(0x2f00e400, 0x1000);
+        assert_eq!((movi_d.mnemonic.as_str(), movi_d.operands.as_str()), ("movi", "d0, #0"));
+        let orr = at(0x4f001640, 0x1000);
+        assert_eq!((orr.mnemonic.as_str(), orr.operands.as_str()), ("orr", "v0.4s, #0x12"));
+        let bic = at(0x6f0717e1, 0x1000);
+        assert_eq!((bic.mnemonic.as_str(), bic.operands.as_str()), ("bic", "v1.4s, #0xff"));
+
+        let l1 = at(0x4c40a000, 0x1000);
+        assert_eq!((l1.mnemonic.as_str(), l1.operands.as_str(), l1.op), ("ld1", "{v0.16b, v1.16b}, [x0]", Op::Mov));
+        assert!(matches!(l1.ops.get(2), Some(Operand::Mem(m)) if m.size == 32));
+        let l3 = at(0x0c406000, 0x1000);
+        assert_eq!((l3.mnemonic.as_str(), l3.operands.as_str()), ("ld1", "{v0.8b, v1.8b, v2.8b}, [x0]"));
+        let l4 = at(0x4c402000, 0x1000);
+        assert_eq!((l4.mnemonic.as_str(), l4.operands.as_str()), ("ld1", "{v0.16b, v1.16b, v2.16b, v3.16b}, [x0]"));
+        let lp = at(0x4cdfac00, 0x1000);
+        assert_eq!((lp.mnemonic.as_str(), lp.operands.as_str()), ("ld1", "{v0.2d, v1.2d}, [x0], #32"));
+        let sp = at(0x4c9fa000, 0x1000);
+        assert_eq!((sp.mnemonic.as_str(), sp.operands.as_str()), ("st1", "{v0.16b, v1.16b}, [x0], #32"));
+        assert!(matches!(sp.ops.get(0), Some(Operand::Mem(m)) if m.size == 32));
+        let ld2 = at(0x4c408800, 0x1000);
+        assert_eq!((ld2.mnemonic.as_str(), ld2.operands.as_str()), ("ld2", "{v0.4s, v1.4s}, [x0]"));
+        let ld3 = at(0x4cdf4800, 0x1000);
+        assert_eq!((ld3.mnemonic.as_str(), ld3.operands.as_str()), ("ld3", "{v0.4s, v1.4s, v2.4s}, [x0], #48"));
+        let ld4 = at(0x4cdf0800, 0x1000);
+        assert_eq!((ld4.mnemonic.as_str(), ld4.operands.as_str()), ("ld4", "{v0.4s, v1.4s, v2.4s, v3.4s}, [x0], #64"));
+        let r1 = at(0x4d40c800, 0x1000);
+        assert_eq!((r1.mnemonic.as_str(), r1.operands.as_str()), ("ld1r", "{v0.4s}, [x0]"));
+        let r2 = at(0x4dffc800, 0x1000);
+        assert_eq!((r2.mnemonic.as_str(), r2.operands.as_str()), ("ld2r", "{v0.4s, v1.4s}, [x0], #8"));
     }
 
     #[test]

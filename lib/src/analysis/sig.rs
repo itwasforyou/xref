@@ -1,8 +1,6 @@
 use crate::arch::{Op, Operand};
 use super::Function;
 
-// Pattern based library function identification. Only names functions whose
-// instruction sequences match well-known compiler generated shapes.
 pub fn identify(funcs: &mut [Function]) {
     for f in funcs.iter_mut() {
         if f.isThunk || f.library || !f.name.starts_with("sub_") || f.insns.is_empty() || f.insns.len() > 600 {
@@ -29,7 +27,6 @@ enum StringOp {
     Cmps,
 }
 
-// Returns (isRep, base mnemonic) for rep/repne prefixed string instructions.
 fn stringOpParts(mnemonic: &str) -> (bool, &str) {
     let m = mnemonic.trim();
 
@@ -47,7 +44,6 @@ fn stringOpKind(mnemonic: &str) -> Option<(bool, StringOp)> {
 
     for (prefix, kind) in [("stos", 0u8), ("movs", 1), ("scas", 2), ("cmps", 3)] {
         if let Some(rest) = m.strip_prefix(prefix) {
-            // only exact string instructions: stosb/w/d/q or bare, never movsx/movsxd/movss/movsd-xmm
             if rest.is_empty() || matches!(rest, "b" | "w" | "d" | "q") {
                 return Some((isRep, match kind { 0 => StringOp::Stos, 1 => StringOp::Movs, 2 => StringOp::Scas, _ => StringOp::Cmps }));
             }
@@ -57,10 +53,6 @@ fn stringOpKind(mnemonic: &str) -> Option<(bool, StringOp)> {
     None
 }
 
-// Compiler generated string/memory primitives are tiny leaf loops made only of
-// scalar/flag/branch instructions plus rep prefixed string ops. Obfuscated
-// functions contain stray string opcodes inside junk bytes; reject anything
-// with unrelated or privileged instructions.
 fn saneStringPrimitive(f: &Function) -> bool {
     for insn in &f.insns {
         if matches!(insn.op, Op::Other | Op::Simd | Op::Halt) {
@@ -94,8 +86,6 @@ fn matchX86(f: &Function) -> Option<&'static str> {
         return None;
     }
 
-    // __security_check_cookie (MSVC x64/x86):
-    //   cmp rcx, [rip+cookie]; jne ...; rol rcx, 0x10; test cx, cx; ...; ret
     if f.insns.len() <= 20 && f.insns.len() >= 3 {
         let first = &f.insns[0];
         let mut hasRol16 = false;
@@ -127,7 +117,6 @@ fn matchX86(f: &Function) -> Option<&'static str> {
         }
     }
 
-    // string/memory primitives: tiny leaf loops using rep prefixed string instructions
     if f.insns.len() <= 64 && !hasCall(f) && saneStringPrimitive(f) {
         let mut stos = 0u32;
         let mut movs = 0u32;
