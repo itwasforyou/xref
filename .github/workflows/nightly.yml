@@ -44,7 +44,7 @@ jobs:
           cargo test -q -p lib --test nightly_regressions
           cargo test -q -p lib --test real
 
-      - name: Build and publish pre-release
+      - name: Build Windows installer
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -55,3 +55,24 @@ jobs:
           releaseDraft: true
           prerelease: true
           args: "--bundles nsis"
+
+      - name: Prepare portable executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path nightly-assets | Out-Null
+          Copy-Item target/release/xref.exe nightly-assets/xref_0.1.1.nightly-12_25_windows-x64-portable.exe
+          $hash = (Get-FileHash nightly-assets/xref_0.1.1.nightly-12_25_windows-x64-portable.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  xref_0.1.1.nightly-12_25_windows-x64-portable.exe" | Set-Content nightly-assets/SHA256SUMS.txt
+
+      - name: Upload portable executable
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          files: |
+            nightly-assets/xref_0.1.1.nightly-12_25_windows-x64-portable.exe
+            nightly-assets/SHA256SUMS.txt
+          draft: true
+          prerelease: true
+          overwrite_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
